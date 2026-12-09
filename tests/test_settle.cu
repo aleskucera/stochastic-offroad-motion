@@ -1,0 +1,460 @@
+// Tests for body_rest_from_hub_heights and settle_on_three_wheels. Every expected value comes
+// from geometry, not from another implementation: level ground, a tilted plane (where the rest
+// pose has a closed form), a step between the axles, and properties that must hold on any
+// ground (every hub ends at the height its wheel asks for; moving the world moves the result).
+//
+// Runs on the CPU: the functions are __host__ __device__, so the same code runs in a kernel.
+
+#include <cmath>
+#include <cstdio>
+
+#include "settle.cuh"
+
+const float PI = 3.14159265358979f;
+
+// Not square and not at the world origin, so a swapped axis or a forgotten x_min shows up.
+// The map covers x from -1 to 7 and y from 2 to 8.
+const int NX = 160;
+const int NY = 120;
+const float CELL = 0.05f;   // [m]
+const float X_MIN = -1.0f;  // [m]
+const float Y_MIN = 2.0f;   // [m]
+
+const float TOLERANCE = 2e-5f;  // [m] and [rad]
+
+// Helhest: two front wheels and one rear wheel. Wheel order: left, right, rear.
+const float HELHEST_HALF_TRACK = 0.365f;  // [m]
+const float HELHEST_REAR = 0.75f;         // [m] the rear wheel is this far behind the origin
+const Robot HELHEST = {
+    {{0.0f, HELHEST_HALF_TRACK}, {0.0f, -HELHEST_HALF_TRACK}, {-HELHEST_REAR, 0.0f}, {0.0f, 0.0f}},
+    3,
+    0.35f};
+const WheelTriple HELHEST_TRIPLE = {{0, 1, 2}};
+
+// Taros: four wheels, origin at the center. Wheel order: front left, front right, rear left,
+// rear right.
+const Robot TAROS = {{{1.0f, 0.75f}, {1.0f, -0.75f}, {-1.0f, 0.75f}, {-1.0f, -0.75f}}, 4, 0.39f};
+
+// Many rim samples and many rounds, so that neither limits the accuracy of a closed form.
+const SettleSettings FINE = {70.0f * PI / 180.0f, 512, 20};
+
+int failures = 0;
+float heights[NX * NY];
+const HeightMap map = {heights, NX, NY, X_MIN, Y_MIN, CELL};
+
+// World position of the center of cell (ix, iy): where that cell's height sits.
+float center_x(int ix) { return X_MIN + (ix + 0.5f) * CELL; }
+float center_y(int iy) { return Y_MIN + (iy + 0.5f) * CELL; }
+
+// Fills the map with terrain(x, y).
+template <typename Terrain>
+void fill(Terrain terrain) {
+  for (int iy = 0; iy < NY; ++iy) {
+    for (int ix = 0; ix < NX; ++ix) {
+      heights[iy * NX + ix] = terrain(center_x(ix), center_y(iy));
+    }
+  }
+}
+
+// Gentle bumps with no symmetry, for the tests that have no closed form.
+float bumps(float x, float y) {
+  return 0.10f * sinf(0.9f * x) + 0.08f * cosf(1.1f * y) + 0.05f * sinf(0.7f * x + 1.3f * y);
+}
+
+void check_rest(const char* name, BodyRest got, float want_z, float want_pitch, float want_roll,
+                bool want_valid) {
+  bool ok = fabsf(got.z - want_z) < TOLERANCE && fabsf(got.pitch - want_pitch) < TOLERANCE &&
+            fabsf(got.roll - want_roll) < TOLERANCE && got.valid == want_valid;
+  if (!ok) {
+    ++failures;
+  }
+  printf("  %-34s z %9.6f (%9.6f)  pitch %9.6f (%9.6f)  roll %9.6f (%9.6f)  valid %d (%d)  %s\n",
+         name, got.z, want_z, got.pitch, want_pitch, got.roll, want_roll, got.valid, want_valid,
+         ok ? "ok" : "FAIL");
+}
+
+void check_flag(const char* name, bool got, bool want) {
+  bool ok = got == want;
+  if (!ok) {
+    ++failures;
+  }
+  printf("  %-34s %d (want %d)  %s\n", name, got, want, ok ? "ok" : "FAIL");
+}
+
+void check_small(const char* name, float got, float limit) {
+  bool ok = fabsf(got) < limit;
+  if (!ok) {
+    ++failures;
+  }
+  printf("  %-34s %.2e (limit %.0e)  %s\n", name, got, limit, ok ? "ok" : "FAIL");
+}
+
+// ---------------------------------------------------------------------------------------------
+// body_rest_from_hub_heights
+// ---------------------------------------------------------------------------------------------
+
+// TEST 1: hub heights that can be solved by looking at the robot from the side or from behind.
+void test_rest_by_hand() {
+  printf("body rest: cases solved by hand\n");
+  const Wheel left = HELHEST.wheels[0];
+  const Wheel right = HELHEST.wheels[1];
+  const Wheel rear = HELHEST.wheels[2];
+
+  check_rest("all hubs at 1.2", body_rest_from_hub_heights(left, 1.2f, right, 1.2f, rear, 1.2f),
+             1.2f, 0.0f, 0.0f, true);
+
+  // Seen from the side: the rear hub is 0.2 lower at 0.75 behind, so the nose points up by
+  // asin(0.2 / 0.75), which is a NEGATIVE pitch. The origin is between the front hubs.
+  check_rest("rear hub 0.2 lower", body_rest_from_hub_heights(left, 1.2f, right, 1.2f, rear, 1.0f),
+             1.2f, -asinf(0.2f / HELHEST_REAR), 0.0f, true);
+
+  // Seen from behind: the left hub is 0.1 above and the right 0.1 below the origin, across a
+  // track of 0.73, so the body rolls left side up by asin(0.2 / 0.73). The rear hub is on the
+  // roll axis and stays at the origin's height.
+  check_rest("left hub 0.2 above the right",
+             body_rest_from_hub_heights(left, 1.3f, right, 1.1f, rear, 1.2f), 1.2f, 0.0f,
+             asinf(0.2f / (2.0f * HELHEST_HALF_TRACK)), true);
+}
+
+// TEST 2: choose a pose, compute where it puts the hubs, and ask for the pose back.
+// body_to_map is a separate piece with its own sign conventions, so this also checks that the
+// two agree on what roll and pitch mean. Any three wheels of a rigid robot, in any order, must
+// give the same pose.
+void test_rest_round_trip() {
+  printf("body rest: pose -> hub heights -> pose\n");
+  const BodyPose pose = {3.0f, 5.0f, 1.7f, 0.9f, -0.25f, 0.15f};
+  float hub_height[4];
+  for (int i = 0; i < 4; ++i) {
+    hub_height[i] = body_to_map(pose, {TAROS.wheels[i].x, TAROS.wheels[i].y, 0.0f}).z;
+  }
+
+  auto check_triple = [&](const char* name, int i0, int i1, int i2) {
+    check_rest(name,
+               body_rest_from_hub_heights(TAROS.wheels[i0], hub_height[i0], TAROS.wheels[i1],
+                                          hub_height[i1], TAROS.wheels[i2], hub_height[i2]),
+               pose.z, pose.pitch, pose.roll, true);
+  };
+
+  check_triple("wheels 0 1 2", 0, 1, 2);
+  check_triple("wheels 0 1 3", 0, 1, 3);
+  check_triple("wheels 0 2 3", 0, 2, 3);
+  check_triple("wheels 1 2 3", 1, 2, 3);
+  check_triple("wheels 3 0 2 (other order)", 3, 0, 2);
+  check_triple("wheels 2 1 0 (other order)", 2, 1, 0);
+}
+
+// TEST 3: the valid flag.
+// The rear hub is 0.75 from the front axle, so it can be at most 0.75 lower or higher. The limit
+// in the code is just short of that (rise_forward^2 <= 0.999, a drop of about 0.7496).
+void test_rest_valid() {
+  printf("body rest: valid flag\n");
+  const Wheel left = HELHEST.wheels[0];
+  const Wheel right = HELHEST.wheels[1];
+  const Wheel rear = HELHEST.wheels[2];
+
+  auto rest_with_rear_drop = [&](float drop) {
+    return body_rest_from_hub_heights(left, 2.0f, right, 2.0f, rear, 2.0f - drop);
+  };
+
+  check_flag("rear 0.70 lower", rest_with_rear_drop(0.70f).valid, true);
+  check_flag("rear 0.74 lower", rest_with_rear_drop(0.74f).valid, true);
+  check_flag("rear 0.76 lower", rest_with_rear_drop(0.76f).valid, false);
+  check_flag("rear 3.00 lower", rest_with_rear_drop(3.00f).valid, false);
+  check_flag("rear 3.00 higher", rest_with_rear_drop(-3.00f).valid, false);
+
+  BodyRest cliff = rest_with_rear_drop(3.00f);
+  check_flag("placeholder pose is finite",
+             std::isfinite(cliff.z) && std::isfinite(cliff.pitch) && std::isfinite(cliff.roll),
+             true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// settle_on_three_wheels
+// ---------------------------------------------------------------------------------------------
+
+// TEST 4: flat ground at height c.
+// The body is level and its origin is one wheel radius above the ground, whatever the heading
+// and whatever the steering. One map is below zero.
+void test_settle_flat() {
+  printf("settle: flat ground\n");
+  const Placement straight = {2.0f, 5.0f, 0.0f, {0.0f, 0.0f, 0.0f, 0.0f}};
+  const Placement turned = {2.0f, 5.0f, 2.2f, {0.0f, 0.0f, 0.0f, 0.0f}};
+  const Placement steered = {3.0f, 5.0f, -0.7f, {0.4f, -0.3f, 1.1f, -0.9f}};
+
+  auto check_at = [&](const char* name, const Robot& robot, const Placement& placement,
+                      WheelTriple triple, float ground) {
+    TripleRest got = settle_on_three_wheels(map, robot, placement, FINE, triple);
+    check_rest(name, got.rest, ground + robot.wheel_radius, 0.0f, 0.0f, true);
+    check_flag("  in_bounds", got.in_bounds, true);
+  };
+
+  fill([](float, float) { return 0.4f; });
+  check_at("Helhest, heading +x", HELHEST, straight, HELHEST_TRIPLE, 0.4f);
+  check_at("Helhest, arbitrary heading", HELHEST, turned, HELHEST_TRIPLE, 0.4f);
+  check_at("Taros 0 1 3, steered", TAROS, steered, {{0, 1, 3}}, 0.4f);
+
+  fill([](float, float) { return -2.0f; });
+  check_at("Helhest, ground below zero", HELHEST, turned, HELHEST_TRIPLE, -2.0f);
+}
+
+// The geometry behind tests 5 to 7. On the plane z = a*x + b*y + c, a body heading along yaw
+// sees the slope g_f = a*cos(yaw) + b*sin(yaw) ahead of itself and g_l = -a*sin(yaw) + b*cos(yaw)
+// to its left. A wheel heading along the slope g rests with its hub r*sqrt(1 + g^2) above the
+// plane (see test_wheel.cu). If all three wheels have the same heading, all three hubs are the
+// same distance above the plane, so the hub plane is parallel to the ground:
+//
+//   pitch = -atan(g_f)                 the forward axis climbs with slope g_f
+//   roll  = atan(g_l * cos(pitch))     the left axis lies in the ground plane
+//   z     = plane height under the origin + r*sqrt(1 + g^2)
+const float PLANE_A = 0.20f;   // slope along x; different from B so the axes cannot be confused
+const float PLANE_B = -0.10f;  // slope along y
+const float PLANE_C = 1.0f;
+
+float plane(float x, float y) { return PLANE_A * x + PLANE_B * y + PLANE_C; }
+
+// TEST 5: a tilted plane, wheels not steered.
+void test_settle_plane() {
+  printf("settle: tilted plane, wheels straight\n");
+  fill(plane);
+
+  auto check_at = [&](const char* name, const Robot& robot, WheelTriple triple, float yaw) {
+    Placement placement = {3.1f, 4.8f, yaw, {0.0f, 0.0f, 0.0f, 0.0f}};
+    float g_f = PLANE_A * cosf(yaw) + PLANE_B * sinf(yaw);
+    float g_l = -PLANE_A * sinf(yaw) + PLANE_B * cosf(yaw);
+    float pitch = -atanf(g_f);
+    TripleRest got = settle_on_three_wheels(map, robot, placement, FINE, triple);
+    check_rest(name, got.rest,
+               plane(placement.x, placement.y) + robot.wheel_radius * sqrtf(1.0f + g_f * g_f),
+               pitch, atanf(g_l * cosf(pitch)), true);
+  };
+
+  check_at("Helhest, heading +x", HELHEST, HELHEST_TRIPLE, 0.0f);
+  check_at("Helhest, heading +y", HELHEST, HELHEST_TRIPLE, PI / 2);
+  check_at("Helhest, heading -x", HELHEST, HELHEST_TRIPLE, PI);
+  check_at("Helhest, arbitrary heading", HELHEST, HELHEST_TRIPLE, 0.6f);
+  check_at("Taros 0 1 2", TAROS, {{0, 1, 2}}, -1.9f);
+  check_at("Taros 1 2 3", TAROS, {{1, 2, 3}}, -1.9f);
+  check_at("Taros 3 0 2 (other order)", TAROS, {{3, 0, 2}}, -1.9f);
+}
+
+// TEST 6: a tilted plane, the three carrying wheels steered by the same angle.
+// The hub plane is still parallel to the ground, but its distance from the ground follows the
+// slope along the WHEEL heading. The fourth wheel is steered differently: it does not carry the
+// body, so its angle must not matter. A triple that skips a wheel shows whether each wheel gets
+// its own steering angle.
+void test_settle_plane_steered() {
+  printf("settle: tilted plane, carrying wheels steered alike\n");
+  fill(plane);
+  const float yaw = 0.3f;
+  const float steer = 0.5f;
+  const float other = -1.2f;
+  const float g_f = PLANE_A * cosf(yaw) + PLANE_B * sinf(yaw);
+  const float g_l = -PLANE_A * sinf(yaw) + PLANE_B * cosf(yaw);
+  const float g_wheel = PLANE_A * cosf(yaw + steer) + PLANE_B * sinf(yaw + steer);
+  const float pitch = -atanf(g_f);
+  const float roll = atanf(g_l * cosf(pitch));
+
+  auto check_at = [&](const char* name, WheelTriple triple, int idle_wheel) {
+    Placement placement = {3.1f, 4.8f, yaw, {steer, steer, steer, steer}};
+    placement.steer[idle_wheel] = other;
+    TripleRest got = settle_on_three_wheels(map, TAROS, placement, FINE, triple);
+    check_rest(
+        name, got.rest,
+        plane(placement.x, placement.y) + TAROS.wheel_radius * sqrtf(1.0f + g_wheel * g_wheel),
+        pitch, roll, true);
+  };
+
+  check_at("Taros 0 1 2, wheel 3 idle", {{0, 1, 2}}, 3);
+  check_at("Taros 0 1 3, wheel 2 idle", {{0, 1, 3}}, 2);
+  check_at("Taros 0 2 3, wheel 1 idle", {{0, 2, 3}}, 1);
+  check_at("Taros 1 2 3, wheel 0 idle", {{1, 2, 3}}, 0);
+}
+
+// TEST 7: a tilted plane, one round only.
+// The first round places the hubs as if the body were level, so the hub plane rises by exactly
+// g_f per HORIZONTAL meter forward and g_l per horizontal meter to the left. Read as a rigid
+// pose, that is pitch = -asin(g_f) and roll = asin(g_l / cos(pitch)): close to the true rest of
+// test 5, but not equal. This checks that the start is level and that n_rounds is obeyed.
+void test_settle_one_round() {
+  printf("settle: tilted plane, one round\n");
+  fill(plane);
+  const SettleSettings one_round = {FINE.max_contact_angle, FINE.n_side, 1};
+  const Placement placement = {3.1f, 4.8f, 0.6f, {0.0f, 0.0f, 0.0f, 0.0f}};
+  const float g_f = PLANE_A * cosf(placement.yaw) + PLANE_B * sinf(placement.yaw);
+  const float g_l = -PLANE_A * sinf(placement.yaw) + PLANE_B * cosf(placement.yaw);
+  const float pitch = -asinf(g_f);
+
+  TripleRest got = settle_on_three_wheels(map, HELHEST, placement, one_round, HELHEST_TRIPLE);
+  check_rest("Helhest", got.rest,
+             plane(placement.x, placement.y) + HELHEST.wheel_radius * sqrtf(1.0f + g_f * g_f),
+             pitch, asinf(g_l / cosf(pitch)), true);
+}
+
+// TEST 8: a step between the front axle and the rear wheel.
+// The front wheels stand on the upper level and the rear wheel on the lower one, each on locally
+// flat ground, so every hub is one radius above its own level. Seen from the side, the rear hub
+// is `drop` lower at 0.75 behind: pitch = -asin(drop / 0.75), no roll, origin at upper + r.
+// The rim samples are kept short (30 degrees) so that no wheel reaches the step itself. The
+// rear hub moves forward as the body pitches, so this needs the refinement rounds.
+void test_settle_step() {
+  printf("settle: step between the axles\n");
+  const SettleSettings settings = {30.0f * PI / 180.0f, 64, 20};
+  const float upper = 1.5f;
+  const float drop = 0.3f;
+  const float want_pitch = -asinf(drop / HELHEST_REAR);
+
+  // Heading +x: the step runs along y, 0.35 behind the front axle
+  fill([&](float x, float) { return x >= 3.65f ? upper : upper - drop; });
+  TripleRest along_x =
+      settle_on_three_wheels(map, HELHEST, {4.0f, 5.0f, 0.0f, {}}, settings, HELHEST_TRIPLE);
+  check_rest("heading +x", along_x.rest, upper + HELHEST.wheel_radius, want_pitch, 0.0f, true);
+
+  // Heading +y: the same step turned by a quarter turn
+  fill([&](float, float y) { return y >= 4.65f ? upper : upper - drop; });
+  TripleRest along_y =
+      settle_on_three_wheels(map, HELHEST, {3.0f, 5.0f, PI / 2, {}}, settings, HELHEST_TRIPLE);
+  check_rest("heading +y", along_y.rest, upper + HELHEST.wheel_radius, want_pitch, 0.0f, true);
+}
+
+// TEST 9: a cliff between the front axle and the rear wheel.
+// The lower level is 2 m down, but the rear hub is only 0.75 from the front axle: no pose puts
+// all three wheels on the ground, so the result must be marked invalid, however many rounds run.
+void test_settle_cliff() {
+  printf("settle: cliff between the axles\n");
+  fill([](float x, float) { return x >= 3.65f ? 1.5f : -0.5f; });
+  const Placement placement = {4.0f, 5.0f, 0.0f, {}};
+
+  for (int n_rounds = 1; n_rounds <= 6; ++n_rounds) {
+    SettleSettings settings = {30.0f * PI / 180.0f, 64, n_rounds};
+    char name[40];
+    snprintf(name, sizeof(name), "valid after %d round(s)", n_rounds);
+    check_flag(name,
+               settle_on_three_wheels(map, HELHEST, placement, settings, HELHEST_TRIPLE).rest.valid,
+               false);
+  }
+}
+
+// TEST 10: uneven ground, where no closed form exists.
+// Whatever the pose is, it is a rest only if every carrying hub is exactly at the height its
+// wheel asks for at that place and heading. The check uses the pieces settle is built from, but
+// not its loop: it asks whether the answer is a fixed point. Each wheel is steered differently,
+// so a wheel that gets another wheel's steering angle ends at the wrong height.
+void test_settle_hubs_at_required_heights() {
+  printf("settle: every hub at its required height, uneven ground\n");
+  fill(bumps);
+
+  auto check_at = [&](const char* name, const Robot& robot, const Placement& placement,
+                      WheelTriple triple) {
+    TripleRest got = settle_on_three_wheels(map, robot, placement, FINE, triple);
+    BodyPose pose = {placement.x,   placement.y,    got.rest.z,
+                     placement.yaw, got.rest.pitch, got.rest.roll};
+    float worst = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+      int i = triple.index[k];
+      Vec3 hub = body_to_map(pose, {robot.wheels[i].x, robot.wheels[i].y, 0.0f});
+      WheelContact contact = wheel_contact(map, hub.x, hub.y, placement.yaw + placement.steer[i],
+                                           robot.wheel_radius, FINE.max_contact_angle, FINE.n_side);
+      worst = fmaxf(worst, fabsf(hub.z - contact.center_height));
+    }
+    check_small(name, worst, TOLERANCE);
+    check_flag("  valid and in_bounds", got.rest.valid && got.in_bounds, true);
+  };
+
+  const Placement helhest_placement = {2.6f, 4.3f, 0.8f, {0.3f, -0.5f, 0.9f, 0.0f}};
+  const Placement taros_placement = {3.4f, 5.2f, -2.1f, {0.6f, -0.4f, 1.0f, -0.8f}};
+  check_at("Helhest", HELHEST, helhest_placement, HELHEST_TRIPLE);
+  check_at("Taros 0 1 2", TAROS, taros_placement, {{0, 1, 2}});
+  check_at("Taros 0 1 3", TAROS, taros_placement, {{0, 1, 3}});
+  check_at("Taros 0 2 3", TAROS, taros_placement, {{0, 2, 3}});
+  check_at("Taros 1 2 3", TAROS, taros_placement, {{1, 2, 3}});
+}
+
+// TEST 11: more rounds must not change a converged result.
+void test_settle_converged() {
+  printf("settle: 10 rounds against 40 rounds, uneven ground\n");
+  fill(bumps);
+  const Placement placement = {3.4f, 5.2f, -2.1f, {0.6f, -0.4f, 1.0f, -0.8f}};
+  const SettleSettings few = {FINE.max_contact_angle, FINE.n_side, 10};
+  const SettleSettings many = {FINE.max_contact_angle, FINE.n_side, 40};
+
+  BodyRest want = settle_on_three_wheels(map, TAROS, placement, many, {{0, 1, 3}}).rest;
+  BodyRest got = settle_on_three_wheels(map, TAROS, placement, few, {{0, 1, 3}}).rest;
+  check_rest("Taros 0 1 3", got, want.z, want.pitch, want.roll, true);
+}
+
+// TEST 12: moving the world moves the result with it.
+// The same height array is used as a map whose corner is shifted, and the robot is shifted by
+// the same amount: the pose must not change. Then the ground is raised by a constant: only z
+// changes, by that constant.
+void test_settle_moved_world() {
+  printf("settle: shifted and raised world, uneven ground\n");
+  fill(bumps);
+  const Placement placement = {2.6f, 4.3f, 0.8f, {0.3f, -0.5f, 0.9f, 0.0f}};
+  BodyRest base = settle_on_three_wheels(map, HELHEST, placement, FINE, HELHEST_TRIPLE).rest;
+
+  const float shift_x = 13.0f;
+  const float shift_y = -7.5f;
+  const HeightMap shifted_map = {heights, NX, NY, X_MIN + shift_x, Y_MIN + shift_y, CELL};
+  Placement shifted = placement;
+  shifted.x += shift_x;
+  shifted.y += shift_y;
+  check_rest("shifted in x and y",
+             settle_on_three_wheels(shifted_map, HELHEST, shifted, FINE, HELHEST_TRIPLE).rest,
+             base.z, base.pitch, base.roll, true);
+
+  const float raise = 3.0f;
+  fill([&](float x, float y) { return bumps(x, y) + raise; });
+  check_rest("raised by 3",
+             settle_on_three_wheels(map, HELHEST, placement, FINE, HELHEST_TRIPLE).rest,
+             base.z + raise, base.pitch, base.roll, true);
+}
+
+// TEST 13: the in_bounds flag, on flat ground.
+// Helhest heads along +x near the low-x edge of the map. Its rear wheel is 0.75 behind the
+// origin and that wheel's last rim sample another r*sin(max_contact_angle) behind the hub, so
+// the flag must flip when the origin comes closer to the edge than the sum of the two.
+// Near the high-x edge it is the front wheels that reach outside, by their rim samples alone;
+// they are the first two wheels of the triple, so a flag kept from the last wheel only is wrong.
+void test_settle_in_bounds() {
+  printf("settle: in_bounds at the map edge\n");
+  fill([](float, float) { return 0.4f; });
+  const float reach = HELHEST_REAR + HELHEST.wheel_radius * sinf(FINE.max_contact_angle);
+  const float margin = 0.01f;  // [m]
+
+  auto in_bounds_at = [&](float x) {
+    return settle_on_three_wheels(map, HELHEST, {x, 5.0f, 0.0f, {}}, FINE, HELHEST_TRIPLE)
+        .in_bounds;
+  };
+
+  check_flag("middle of the map", in_bounds_at(3.0f), true);
+  check_flag("rear wheel just inside", in_bounds_at(X_MIN + reach + margin), true);
+  check_flag("rear wheel just outside", in_bounds_at(X_MIN + reach - margin), false);
+
+  const float x_max = X_MIN + NX * CELL;
+  const float front_reach = HELHEST.wheel_radius * sinf(FINE.max_contact_angle);
+  check_flag("front wheels just inside", in_bounds_at(x_max - front_reach - margin), true);
+  check_flag("front wheels just outside", in_bounds_at(x_max - front_reach + margin), false);
+}
+
+int main() {
+  test_rest_by_hand();
+  test_rest_round_trip();
+  test_rest_valid();
+  test_settle_flat();
+  test_settle_plane();
+  test_settle_plane_steered();
+  test_settle_one_round();
+  test_settle_step();
+  test_settle_cliff();
+  test_settle_hubs_at_required_heights();
+  test_settle_converged();
+  test_settle_moved_world();
+  test_settle_in_bounds();
+
+  if (failures == 0) {
+    printf("test_settle: all checks passed\n");
+    return 0;
+  }
+  printf("test_settle: %d check(s) FAILED\n", failures);
+  return 1;  // a non-zero exit code is how ctest sees a failure
+}

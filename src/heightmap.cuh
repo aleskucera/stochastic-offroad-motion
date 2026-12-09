@@ -3,17 +3,16 @@
 #include <cmath>
 
 struct HeightMap {
-  const float* h; // nx * ny heights; the cell at (ix, iy) is h[iy * nx + ix]
-  int nx, ny; // number of cells along x and along y
-  float x_min, y_min; // world position of the map's min corner [m]
-  float cell; // cell size [m]
+  const float* h;      // nx * ny heights; the cell at (ix, iy) is h[iy * nx + ix]
+  int nx, ny;          // number of cells along x and along y
+  float x_min, y_min;  // world position of the map's min corner [m]
+  float cell;          // cell size [m]
 };
 
 struct HeightSample {
   float height;
   bool in_bounds;
 };
-
 
 __host__ __device__ inline float clampf(float value, float low, float high) {
   return fminf(fmaxf(value, low), high);
@@ -35,7 +34,7 @@ __host__ __device__ inline HeightSample sample_height(const HeightMap& m, float 
 
   // The two neighboring cells along each axis, and the fraction between them (0 at lo, 1 at hi)
   int ix_lo = (int)floorf(grid_x);
-  int ix_hi = (ix_lo + 1 < m.nx) ? ix_lo + 1 : m.nx - 1; // the last cell has no upper neighbor
+  int ix_hi = (ix_lo + 1 < m.nx) ? ix_lo + 1 : m.nx - 1;  // the last cell has no upper neighbor
   float tx = grid_x - ix_lo;
 
   int iy_lo = (int)floorf(grid_y);
@@ -52,8 +51,8 @@ __host__ __device__ inline HeightSample sample_height(const HeightMap& m, float 
 }
 
 __global__ void sample_height_kernel(HeightMap map, const float* x, const float* y,
-                                       HeightSample* out, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;  // the last block usually has more threads than remaining points
-    out[i] = sample_height(map, x[i], y[i]);
-  }
+                                     HeightSample* out, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;  // the last block usually has more threads than remaining points
+  out[i] = sample_height(map, x[i], y[i]);
+}

@@ -1,0 +1,7 @@
+# Settings for clangd, the language server that gives the editor completion, go-to-definition
+# and error marks. The build uses nvcc; these three nvcc-only flags are unknown to clangd.
+CompileFlags:
+  Remove:
+    - -forward-unknown-to-host-compiler
+    - -fmad=*
+    - --generate-code=*
