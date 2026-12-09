@@ -7,6 +7,8 @@
 #include "robot.cuh"
 #include "wheel.cuh"
 
+const int MAX_RESTS = MAX_WHEELS - 2;
+
 struct Placement {
   float x, y;               // position of the body origin on the map [m]
   float yaw;                // heading [rad]
@@ -33,6 +35,12 @@ struct TripleRest {
 
 struct WheelTriple {
   int index[3];  // which three wheels carry the body
+};
+
+struct Settle {
+  TripleRest rest[MAX_RESTS];  // the poses the robot can rock between, best first
+  float gap[MAX_RESTS];        // smallest gap among the wheels each rest leaves out [m]
+  int n_rests;                 // robot.n_wheels - 2
 };
 
 // Largest allowed value of rise_forward^2 + rise_left^2, see body_rest_from_hub_heights. A real
@@ -140,4 +148,107 @@ __host__ __device__ inline TripleRest settle_on_three_wheels(const HeightMap& ma
   }
 
   return {rest, in_bounds};
+}
+
+// How far a wheel is above the ground when the body is in the given rest [m].
+//
+// Meant for the wheel that the rest does not stand on. The body is rigid, so that wheel's hub is
+// already fixed by the rest. Positive: the wheel hangs in the air. Zero: it just touches.
+// Negative: it would be under the ground, so the body cannot be in this rest.
+//
+// The answer depends on the terrain under this wheel, so triple_rest.in_bounds is cleared if any
+// of the wheel's samples fell outside the map.
+__host__ __device__ inline float wheel_gap(const HeightMap& map, const Robot& robot,
+                                           const Placement& placement,
+                                           const SettleSettings& settings, TripleRest& triple_rest,
+                                           int wheel_number) {
+  // Where the rest puts the hub
+  BodyRest rest = triple_rest.rest;
+  BodyPose pose = {placement.x, placement.y, rest.z, placement.yaw, rest.pitch, rest.roll};
+  Wheel wheel = robot.wheels[wheel_number];
+  Vec3 hub = body_to_map(pose, {wheel.x, wheel.y, 0});
+
+  // How high the hub would have to be there for the wheel to rest on the ground
+  float heading = placement.yaw + placement.steer[wheel_number];
+  WheelContact contact = wheel_contact(map, hub.x, hub.y, heading, robot.wheel_radius,
+                                       settings.max_contact_angle, settings.n_side);
+  triple_rest.in_bounds = triple_rest.in_bounds && contact.in_bounds;
+
+  return hub.z - contact.center_height;
+}
+
+// Below this, three hubs count as lying on one line and cannot carry the body. It is twice the
+// area of the hub triangle [m^2]; on a real robot that is a few tenths.
+const float MIN_HUB_TRIANGLE_DET = 1e-6f;
+
+// Finds every pose in which the robot can rest at a given placement.
+//
+// A rigid body stands on three wheels. A triple of wheels is a rest if no other wheel would be
+// under the ground, that is, if the smallest gap among the wheels it leaves out is not negative.
+// On uneven ground a robot with n wheels has n - 2 such triples and can rock between them; on a
+// plane they all describe the same pose.
+//
+// Every triple is settled and scored by that smallest gap, and the n - 2 best are returned, best
+// first. Taking the best n - 2, and not those with a gap >= 0, needs no tolerance on flat ground,
+// where every gap is zero up to rounding. A returned rest is real only if its `valid` flag is set
+// and its gap is not clearly negative.
+//
+// With three wheels nothing is left out: one rest is returned and its gap is INFINITY.
+__host__ __device__ inline Settle settle(const HeightMap& map, const Robot& robot,
+                                         const Placement& placement,
+                                         const SettleSettings& settings) {
+  // Every slot starts invalid with the worst gap, so any real rest replaces it
+  Settle result;
+  result.n_rests = robot.n_wheels - 2;
+  for (int slot = 0; slot < result.n_rests; ++slot) {
+    result.rest[slot] = {{0, 0, 0, false}, false};
+    result.gap[slot] = -INFINITY;
+  }
+
+  // Every triple of wheels i < j < k, each exactly once
+  for (int i = 0; i < robot.n_wheels; ++i) {
+    for (int j = i + 1; j < robot.n_wheels; ++j) {
+      for (int k = j + 1; k < robot.n_wheels; ++k) {
+        Wheel a = robot.wheels[i];
+        Wheel b = robot.wheels[j];
+        Wheel c = robot.wheels[k];
+        float det = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+        if (fabsf(det) < MIN_HUB_TRIANGLE_DET) {
+          continue;
+        }
+
+        TripleRest triple_rest =
+            settle_on_three_wheels(map, robot, placement, settings, {{i, j, k}});
+
+        // Smallest gap among the wheels this triple leaves out; an invalid rest ranks last
+        float min_gap = -INFINITY;
+        if (triple_rest.rest.valid) {
+          min_gap = INFINITY;
+          for (int other = 0; other < robot.n_wheels; ++other) {
+            if (other == i || other == j || other == k) {
+              continue;
+            }
+            float gap = wheel_gap(map, robot, placement, settings, triple_rest, other);
+            min_gap = fminf(min_gap, gap);
+          }
+        }
+
+        // Insert into the list of the best rests: find the first slot this one beats, move that
+        // slot and the ones after it down by one (from the bottom up), and take its place
+        for (int slot = 0; slot < result.n_rests; ++slot) {
+          if (min_gap > result.gap[slot]) {
+            for (int s = result.n_rests - 1; s > slot; --s) {
+              result.rest[s] = result.rest[s - 1];
+              result.gap[s] = result.gap[s - 1];
+            }
+            result.rest[slot] = triple_rest;
+            result.gap[slot] = min_gap;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  return result;
 }

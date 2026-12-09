@@ -1,10 +1,12 @@
-// Tests for body_rest_from_hub_heights and settle_on_three_wheels. Every expected value comes
-// from geometry, not from another implementation: level ground, a tilted plane (where the rest
-// pose has a closed form), a step between the axles, and properties that must hold on any
-// ground (every hub ends at the height its wheel asks for; moving the world moves the result).
+// Tests for body_rest_from_hub_heights, settle_on_three_wheels, wheel_gap and settle. Every
+// expected value comes from geometry, not from another implementation: level ground, a tilted
+// plane (where the rest pose has a closed form), a step between the axles, one wheel on a bump,
+// and properties that must hold on any ground (every hub ends at the height its wheel asks for;
+// no wheel of a rest is under the ground; moving the world moves the result).
 //
 // Runs on the CPU: the functions are __host__ __device__, so the same code runs in a kernel.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -436,6 +438,328 @@ void test_settle_in_bounds() {
   check_flag("front wheels just outside", in_bounds_at(x_max - front_reach + margin), false);
 }
 
+// ---------------------------------------------------------------------------------------------
+// wheel_gap and settle (every rest of the robot)
+// ---------------------------------------------------------------------------------------------
+
+// A rigid robot with six wheels in two rows: Taros with a middle axle. Wheel order: front left,
+// front right, middle left, middle right, rear left, rear right.
+const Robot SIX = {
+    {{1.0f, 0.75f}, {1.0f, -0.75f}, {0.0f, 0.75f}, {0.0f, -0.75f}, {-1.0f, 0.75f}, {-1.0f, -0.75f}},
+    6,
+    0.39f};
+
+const float TAROS_WHEELBASE = 2.0f;  // [m] also the distance between the outer axles of SIX
+const float TAROS_TRACK = 1.5f;      // [m]
+
+// Flat ground at `ground`, raised by `bump` under one corner of a robot that stands at (cx, cy)
+// heading +x. The corner is given by the signs of its wheel's x and y in the body frame. The
+// raised area starts well inside the wheel's reach, so that wheel stands on it completely, and
+// ends well before any other wheel.
+void fill_corner_bump(float cx, float cy, float sign_x, float sign_y, float ground, float bump) {
+  fill([=](float x, float y) {
+    bool raised = sign_x * (x - cx) > 0.3f && sign_y * (y - cy) > 0.35f;
+    return raised ? ground + bump : ground;
+  });
+}
+
+// Height of one hub above the height its wheel needs, computed here from the two basic pieces
+// and not with wheel_gap.
+float gap_by_hand(const Robot& robot, const Placement& placement, BodyRest rest, int wheel) {
+  BodyPose pose = {placement.x, placement.y, rest.z, placement.yaw, rest.pitch, rest.roll};
+  Vec3 hub = body_to_map(pose, {robot.wheels[wheel].x, robot.wheels[wheel].y, 0.0f});
+  WheelContact contact = wheel_contact(map, hub.x, hub.y, placement.yaw + placement.steer[wheel],
+                                       robot.wheel_radius, FINE.max_contact_angle, FINE.n_side);
+  return hub.z - contact.center_height;
+}
+
+// Index of the returned rest with this pitch and roll, or -1.
+int find_rest(const Settle& got, float pitch, float roll) {
+  for (int s = 0; s < got.n_rests; ++s) {
+    if (fabsf(got.rest[s].rest.pitch - pitch) < TOLERANCE &&
+        fabsf(got.rest[s].rest.roll - roll) < TOLERANCE) {
+      return s;
+    }
+  }
+  return -1;
+}
+
+// TEST 14: wheel_gap, on Taros with one wheel on a 10 cm bump.
+// Seen from the hubs, the ground is level except that one wheel must be `bump` higher. A triple
+// that leaves out the raised wheel stands level, and the raised wheel would be `bump` deep in
+// its ground. Leaving out the wheel diagonally opposite tilts the body up toward the raised
+// corner and pushes the opposite corner down by the same amount: also -bump. Leaving out either
+// of the other two lifts that wheel off the ground by +bump (the four hubs form a rectangle, so
+// the two diagonals have the same midpoint).
+void test_wheel_gap() {
+  printf("wheel gap: Taros, one wheel on a bump\n");
+  const float bump = 0.1f;
+  const Placement placement = {3.0f, 5.0f, 0.0f, {}};
+
+  for (int raised = 0; raised < 4; ++raised) {
+    Wheel w = TAROS.wheels[raised];
+    fill_corner_bump(placement.x, placement.y, w.x > 0 ? 1.0f : -1.0f, w.y > 0 ? 1.0f : -1.0f, 0.4f,
+                     bump);
+    for (int left_out = 0; left_out < 4; ++left_out) {
+      WheelTriple triple;
+      for (int k = 0; k < 3; ++k) {
+        triple.index[k] = k < left_out ? k : k + 1;
+      }
+      TripleRest rest = settle_on_three_wheels(map, TAROS, placement, FINE, triple);
+      float got = wheel_gap(map, TAROS, placement, FINE, rest, left_out);
+      bool on_raised_diagonal = left_out == raised || left_out == 3 - raised;
+      char name[48];
+      snprintf(name, sizeof(name), "wheel %d raised, wheel %d left out", raised, left_out);
+      check_small(name, got - (on_raised_diagonal ? -bump : bump), TOLERANCE);
+    }
+  }
+}
+
+// TEST 15: a robot with three wheels has one rest, the plain three-wheel settle.
+void test_all_rests_three_wheels() {
+  printf("all rests: three wheels, uneven ground\n");
+  fill(bumps);
+  const Placement placement = {2.6f, 4.3f, 0.8f, {0.3f, -0.5f, 0.9f}};
+  Settle got = settle(map, HELHEST, placement, FINE);
+  BodyRest want = settle_on_three_wheels(map, HELHEST, placement, FINE, HELHEST_TRIPLE).rest;
+
+  check_flag("one rest", got.n_rests == 1, true);
+  check_rest("equal to the three-wheel settle", got.rest[0].rest, want.z, want.pitch, want.roll,
+             true);
+  check_flag("no wheel left out: gap is INFINITY", got.gap[0] == INFINITY, true);
+}
+
+// TEST 16: flat ground and a tilted plane.
+// All wheels touch, so the robot cannot rock: every returned rest is the same pose (the closed
+// form of tests 4 and 5) and every gap is zero.
+void test_all_rests_cannot_rock() {
+  printf("all rests: flat ground and tilted plane\n");
+  const Placement placement = {3.1f, 4.8f, 0.6f, {}};
+
+  auto check_all = [&](const char* name, const Robot& robot, float want_z, float want_pitch,
+                       float want_roll) {
+    Settle got = settle(map, robot, placement, FINE);
+    printf("  %s\n", name);
+    check_flag("  number of rests", got.n_rests == robot.n_wheels - 2, true);
+    for (int s = 0; s < got.n_rests; ++s) {
+      check_rest("  rest", got.rest[s].rest, want_z, want_pitch, want_roll, true);
+      check_small("  gap", got.gap[s], TOLERANCE);
+    }
+  };
+
+  fill([](float, float) { return 0.4f; });
+  check_all("flat, Taros", TAROS, 0.4f + TAROS.wheel_radius, 0.0f, 0.0f);
+  check_all("flat, six wheels", SIX, 0.4f + SIX.wheel_radius, 0.0f, 0.0f);
+
+  fill(plane);
+  const float g_f = PLANE_A * cosf(placement.yaw) + PLANE_B * sinf(placement.yaw);
+  const float g_l = -PLANE_A * sinf(placement.yaw) + PLANE_B * cosf(placement.yaw);
+  const float pitch = -atanf(g_f);
+  const float roll = atanf(g_l * cosf(pitch));
+  const float height = plane(placement.x, placement.y);
+  check_all("plane, Taros", TAROS, height + TAROS.wheel_radius * sqrtf(1.0f + g_f * g_f), pitch,
+            roll);
+  check_all("plane, six wheels", SIX, height + SIX.wheel_radius * sqrtf(1.0f + g_f * g_f), pitch,
+            roll);
+}
+
+// TEST 17: Taros with one wheel on a bump: the table with one long leg.
+// The body stands on the raised wheel and the wheel diagonally opposite, and rocks about that
+// diagonal onto either of the other two wheels. With the raised wheel at the front left:
+//
+//   on the rear axle:   the front left hub is `bump` above the rear axle, one wheelbase ahead:
+//                       pitch = -asin(bump / wheelbase), no roll; the front right wheel is in
+//                       the air by `bump`
+//   on the right side:  the front left hub is `bump` above the right side, one track to the
+//                       left: roll = asin(bump / track), no pitch; the rear left wheel is in the
+//                       air by `bump`
+//
+// In both, the origin is halfway up: ground + r + bump / 2. The other corners mirror the signs.
+void test_all_rests_one_wheel_raised() {
+  printf("all rests: Taros, one wheel on a bump\n");
+  const float ground = 0.4f;
+  const float bump = 0.1f;
+  const Placement placement = {3.0f, 5.0f, 0.0f, {}};
+  const float want_z = ground + TAROS.wheel_radius + bump / 2;
+
+  for (int raised = 0; raised < 4; ++raised) {
+    Wheel w = TAROS.wheels[raised];
+    float sign_x = w.x > 0 ? 1.0f : -1.0f;
+    float sign_y = w.y > 0 ? 1.0f : -1.0f;
+    fill_corner_bump(placement.x, placement.y, sign_x, sign_y, ground, bump);
+    Settle got = settle(map, TAROS, placement, FINE);
+    printf("  wheel %d raised\n", raised);
+
+    int pitched = find_rest(got, -asinf(sign_x * bump / TAROS_WHEELBASE), 0.0f);
+    int rolled = find_rest(got, 0.0f, asinf(sign_y * bump / TAROS_TRACK));
+    check_flag("  two rests", got.n_rests == 2, true);
+    check_flag("  the pitched rest is returned", pitched >= 0, true);
+    check_flag("  the rolled rest is returned", rolled >= 0, true);
+    if (pitched >= 0 && rolled >= 0) {
+      check_small("  pitched: z", got.rest[pitched].rest.z - want_z, TOLERANCE);
+      check_small("  pitched: gap", got.gap[pitched] - bump, TOLERANCE);
+      check_small("  rolled: z", got.rest[rolled].rest.z - want_z, TOLERANCE);
+      check_small("  rolled: gap", got.gap[rolled] - bump, TOLERANCE);
+    }
+  }
+}
+
+// TEST 18: six wheels, the front left wheel on a bump.
+// The same two poses as in test 17, but the middle axle changes the gaps and the count:
+//
+//   pitched, on the rear axle:  the middle wheels are halfway along the body, so they hang in
+//                               the air by bump / 2; that is the smallest gap of this rest
+//   rolled, on the right side:  all three right wheels touch. Any two of them describe this
+//                               pose, so it comes back three times, and each time the third
+//                               right wheel is left out with a gap of zero
+//
+// Four rests are returned, best first: the pitched one, then the rolled one three times.
+void test_all_rests_six_wheels() {
+  printf("all rests: six wheels, front left wheel on a bump\n");
+  const float ground = 0.4f;
+  const float bump = 0.1f;
+  const Placement placement = {3.0f, 5.0f, 0.0f, {}};
+  const float want_z = ground + SIX.wheel_radius + bump / 2;
+  fill_corner_bump(placement.x, placement.y, 1.0f, 1.0f, ground, bump);
+  Settle got = settle(map, SIX, placement, FINE);
+
+  check_flag("four rests", got.n_rests == 4, true);
+  check_rest("best: pitched", got.rest[0].rest, want_z, -asinf(bump / TAROS_WHEELBASE), 0.0f, true);
+  check_small("best: gap is half the bump", got.gap[0] - bump / 2, TOLERANCE);
+  for (int s = 1; s < 4; ++s) {
+    check_rest("then: rolled", got.rest[s].rest, want_z, 0.0f, asinf(bump / TAROS_TRACK), true);
+    check_small("then: gap is zero", got.gap[s], TOLERANCE);
+  }
+}
+
+// TEST 19: uneven ground, where no closed form exists.
+// Two properties are checked without using wheel_gap or the order in which settle goes through
+// the triples:
+//
+//   each returned rest is a rest:  no wheel is under the ground, and at least three touch it
+//   none is missed:                the returned gaps are the largest n - 2 found by trying every
+//                                  triple here, and the next triple after them has a wheel
+//                                  clearly under the ground
+//
+// Each wheel is steered differently, so a wheel that gets another wheel's angle shows up.
+void test_all_rests_uneven() {
+  printf("all rests: uneven ground\n");
+  fill(bumps);
+  const float clearly = 1e-3f;  // [m]
+
+  auto check_robot = [&](const char* name, const Robot& robot, const Placement& placement) {
+    Settle got = settle(map, robot, placement, FINE);
+    printf("  %s\n", name);
+
+    for (int s = 0; s < got.n_rests; ++s) {
+      float lowest = INFINITY;
+      int touching = 0;
+      for (int wheel = 0; wheel < robot.n_wheels; ++wheel) {
+        float gap = gap_by_hand(robot, placement, got.rest[s].rest, wheel);
+        lowest = fminf(lowest, gap);
+        touching += fabsf(gap) < TOLERANCE ? 1 : 0;
+      }
+      check_flag("  valid and in_bounds", got.rest[s].rest.valid && got.rest[s].in_bounds, true);
+      check_flag("  no wheel under the ground", lowest > -TOLERANCE, true);
+      check_flag("  at least three wheels touch", touching >= 3, true);
+    }
+
+    // Every triple whose hubs are not on one line, scored by its lowest left-out wheel
+    float scores[20];
+    int n_scores = 0;
+    for (int i = 0; i < robot.n_wheels; ++i) {
+      for (int j = i + 1; j < robot.n_wheels; ++j) {
+        for (int k = j + 1; k < robot.n_wheels; ++k) {
+          Wheel a = robot.wheels[i];
+          Wheel b = robot.wheels[j];
+          Wheel c = robot.wheels[k];
+          if (fabsf((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) < 1e-3f) {
+            continue;
+          }
+          BodyRest rest = settle_on_three_wheels(map, robot, placement, FINE, {{i, j, k}}).rest;
+          float lowest = INFINITY;
+          for (int wheel = 0; wheel < robot.n_wheels; ++wheel) {
+            if (wheel != i && wheel != j && wheel != k) {
+              lowest = fminf(lowest, gap_by_hand(robot, placement, rest, wheel));
+            }
+          }
+          scores[n_scores++] = lowest;
+        }
+      }
+    }
+    std::sort(scores, scores + n_scores, [](float a, float b) { return a > b; });
+
+    for (int s = 0; s < got.n_rests; ++s) {
+      check_small("  gap equals the next largest", got.gap[s] - scores[s], TOLERANCE);
+    }
+    check_flag("  the smallest returned gap is not negative", got.gap[got.n_rests - 1] > -TOLERANCE,
+               true);
+    check_flag("  the next triple is clearly not a rest", scores[got.n_rests] < -clearly, true);
+  };
+
+  check_robot("Taros", TAROS, {3.4f, 5.2f, -2.1f, {0.6f, -0.4f, 1.0f, -0.8f}});
+  check_robot("six wheels", SIX, {3.4f, 5.2f, 0.7f, {0.6f, -0.4f, 0.2f, -0.3f, 1.0f, -0.8f}});
+}
+
+// TEST 20: the rear axle over a cliff.
+// Every triple of Taros has a wheel on each axle, and the axles are 2 m apart with 5 m of height
+// between them, so no triple has a pose. Every returned rest must be marked invalid.
+void test_all_rests_cliff() {
+  printf("all rests: Taros, rear axle over a cliff\n");
+  fill([](float x, float) { return x >= 2.5f ? 1.5f : -3.5f; });
+  Settle got = settle(map, TAROS, {3.0f, 5.0f, 0.0f, {}}, FINE);
+
+  check_flag("two rests", got.n_rests == 2, true);
+  check_flag("first is invalid", got.rest[0].rest.valid, false);
+  check_flag("second is invalid", got.rest[1].rest.valid, false);
+}
+
+// TEST 21: one wheel over a deep hole.
+// The rear right wheel of Taros has 5 m of air under it. Any triple that stands on it has no
+// pose, so only one rest exists: level on the other three wheels, with the fourth wheel hanging
+// 5 m above its ground. The second returned rest must be marked invalid, and the real one must
+// come first.
+void test_all_rests_one_wheel_over_hole() {
+  printf("all rests: Taros, one wheel over a hole\n");
+  const float ground = 1.5f;
+  const float depth = 5.0f;
+  const Placement placement = {3.0f, 5.0f, 0.0f, {}};
+  fill_corner_bump(placement.x, placement.y, -1.0f, -1.0f, ground, -depth);
+  Settle got = settle(map, TAROS, placement, FINE);
+
+  check_rest("first: level on three wheels", got.rest[0].rest, ground + TAROS.wheel_radius, 0.0f,
+             0.0f, true);
+  check_small("first: gap is the depth", got.gap[0] - depth, TOLERANCE);
+  check_flag("second is invalid", got.rest[1].rest.valid, false);
+}
+
+// TEST 22: the in_bounds flag, on flat ground.
+// Taros heads diagonally (yaw 45 degrees) near the low-y edge, so that its rear right wheel, and
+// only that wheel, is the one closest to the edge. When that wheel's samples cross the edge:
+//
+//   wheel_gap for it must clear the flag of a rest that stands on the other three wheels
+//   every rest from settle must be flagged: each one either stands on that wheel or needs its
+//   gap to be accepted
+void test_all_rests_in_bounds() {
+  printf("all rests: in_bounds at the map edge\n");
+  fill([](float, float) { return 0.4f; });
+  const Placement outside = {3.0f, 3.4f, PI / 4, {}};  // lowest sample of wheel 3 at y = 1.90
+  const Placement inside = {3.0f, 3.6f, PI / 4, {}};   // ... at y = 2.10; the map starts at 2
+
+  TripleRest rest = settle_on_three_wheels(map, TAROS, outside, FINE, {{0, 1, 2}});
+  check_flag("three wheels inside", rest.in_bounds, true);
+  float gap = wheel_gap(map, TAROS, outside, FINE, rest, 3);
+  check_flag("after the gap of the wheel outside", rest.in_bounds, false);
+  check_small("its gap (the edge height is held)", gap, TOLERANCE);
+
+  Settle got = settle(map, TAROS, outside, FINE);
+  check_flag("settle, wheel outside: rest 0", got.rest[0].in_bounds, false);
+  check_flag("settle, wheel outside: rest 1", got.rest[1].in_bounds, false);
+  got = settle(map, TAROS, inside, FINE);
+  check_flag("settle, all inside: rest 0", got.rest[0].in_bounds, true);
+  check_flag("settle, all inside: rest 1", got.rest[1].in_bounds, true);
+}
+
 int main() {
   test_rest_by_hand();
   test_rest_round_trip();
@@ -450,6 +774,15 @@ int main() {
   test_settle_converged();
   test_settle_moved_world();
   test_settle_in_bounds();
+  test_wheel_gap();
+  test_all_rests_three_wheels();
+  test_all_rests_cannot_rock();
+  test_all_rests_one_wheel_raised();
+  test_all_rests_six_wheels();
+  test_all_rests_uneven();
+  test_all_rests_cliff();
+  test_all_rests_one_wheel_over_hole();
+  test_all_rests_in_bounds();
 
   if (failures == 0) {
     printf("test_settle: all checks passed\n");
