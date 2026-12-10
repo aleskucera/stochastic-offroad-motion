@@ -1,5 +1,7 @@
 #pragma once
 
+namespace som {
+
 const int MAX_WHEELS = 6;
 
 struct Wheel {
@@ -11,3 +13,5 @@ struct Robot {
   int n_wheels;        // 3 to MAX_WHEELS
   float wheel_radius;  // [m], the same for every wheel
 };
+
+}  // namespace som

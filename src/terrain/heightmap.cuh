@@ -2,7 +2,9 @@
 
 #include <cmath>
 
-#include "platform.cuh"
+#include "common/platform.cuh"
+
+namespace som {
 
 // Every cell must hold a finite height. The mapper fills unmeasured cells before the map gets
 // here; a NaN cell is not detected, and a wheel would silently sink past it.
@@ -53,3 +55,5 @@ __host__ __device__ inline HeightSample sample_height(const HeightMap& m, float 
 
   return {height, in_bounds};
 }
+
+}  // namespace som

@@ -10,7 +10,9 @@
 #include <cmath>
 #include <cstdio>
 
-#include "settle.cuh"
+#include "settle/settle.cuh"
+
+using namespace som;
 
 const float PI = 3.14159265358979f;
 

@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdio>
 
-#include "wheel.cuh"
+#include "robot/wheel.cuh"
+
+using namespace som;
 
 const float PI = 3.14159265358979f;
 

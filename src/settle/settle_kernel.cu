@@ -1,4 +1,6 @@
-#include "settle_kernel.cuh"
+#include "settle/settle_kernel.cuh"
+
+namespace som {
 
 // Settles a batch of placements, one thread per placement.
 //
@@ -112,3 +114,5 @@ bool settle_batch_cuda(const HeightMap& map, const Robot& robot, const SettleSet
   settle_buffers_free(buffers);
   return ok;
 }
+
+}  // namespace som

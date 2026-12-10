@@ -1,6 +1,8 @@
 #pragma once
 
-#include "settle.cuh"
+#include "settle/settle.cuh"
+
+namespace som {
 
 // The settle on the GPU, in layers. A caller that settles repeatedly keeps the buffers and uses
 // the layers directly; settle_batch_cuda at the end does everything in one call.
@@ -62,3 +64,5 @@ void settle_launch(HeightMap device_map, Robot robot, SettleSettings settings,
 // results are then not valid.
 bool settle_batch_cuda(const HeightMap& map, const Robot& robot, const SettleSettings& settings,
                        const Placement* placements, Settle* results, int n);
+
+}  // namespace som

@@ -2,10 +2,12 @@
 
 #include <cmath>
 
-#include "heightmap.cuh"
-#include "pose.cuh"
-#include "robot.cuh"
-#include "wheel.cuh"
+#include "common/pose.cuh"
+#include "robot/robot.cuh"
+#include "robot/wheel.cuh"
+#include "terrain/heightmap.cuh"
+
+namespace som {
 
 const int MAX_RESTS = MAX_WHEELS - 2;
 
@@ -252,3 +254,5 @@ __host__ __device__ inline Settle settle(const HeightMap& map, const Robot& robo
 
   return result;
 }
+
+}  // namespace som

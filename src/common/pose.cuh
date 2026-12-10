@@ -2,7 +2,9 @@
 
 #include <cmath>
 
-#include "platform.cuh"
+#include "common/platform.cuh"
+
+namespace som {
 
 struct Vec3 {
   float x, y, z;
@@ -46,3 +48,5 @@ __host__ __device__ inline Vec3 body_to_map(const BodyPose& pose, Vec3 point_in_
 
   return {pose.x + x3, pose.y + y3, pose.z + z3};
 }
+
+}  // namespace som

@@ -10,25 +10,32 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # last bits of a result, and the CPU and the GPU would then disagree for the same input.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffp-contract=off")
 
-# CUDA is optional: the shared math and its tests build with a C++ compiler alone.
+# `ctest --test-dir build` runs every test registered below; a test passes when it exits with 0.
+enable_testing()
+
+# The shared math: headers only, nothing to compile. Linking `som` gives a target the include
+# path, so that `#include "settle/settle.cuh"` works.
+add_library(som INTERFACE)
+target_include_directories(som INTERFACE src)
+
+# Builds tests/test_<name>.cpp with the C++ compiler and registers it as the test <name>.
+function(som_add_test name)
+  add_executable(test_${name} tests/test_${name}.cpp)
+  target_link_libraries(test_${name} PRIVATE som)
+  add_test(NAME ${name} COMMAND test_${name})
+endfunction()
+
+som_add_test(heightmap)
+som_add_test(wheel)
+som_add_test(settle)
+
+# CUDA is optional: the shared math and the tests above build with a C++ compiler alone.
 include(CheckLanguage)
 check_language(CUDA)
 if(CMAKE_CUDA_COMPILER)
   enable_language(CUDA)
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -fmad=false")
-  add_library(som_cuda src/settle_kernel.cu)
-  target_include_directories(som_cuda PUBLIC src)
+
+  add_library(som_cuda src/settle/settle_kernel.cu)
+  target_link_libraries(som_cuda PUBLIC som)
 endif()
-
-add_executable(test_heightmap tests/test_heightmap.cpp)
-target_include_directories(test_heightmap PRIVATE src)
-add_executable(test_wheel tests/test_wheel.cpp)
-target_include_directories(test_wheel PRIVATE src)
-add_executable(test_settle tests/test_settle.cpp)
-target_include_directories(test_settle PRIVATE src)
-
-# `ctest --test-dir build` runs every test registered here; a test passes when it exits with 0.
-enable_testing()
-add_test(NAME heightmap COMMAND test_heightmap)
-add_test(NAME wheel COMMAND test_wheel)
-add_test(NAME settle COMMAND test_settle)

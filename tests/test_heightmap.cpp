@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdio>
 
-#include "heightmap.cuh"
+#include "terrain/heightmap.cuh"
+
+using namespace som;
 
 // A deliberately awkward map: not square, and not at the world origin, so a swapped axis
 // or a forgotten x_min cannot cancel out.

@@ -2,7 +2,9 @@
 
 #include <cmath>
 
-#include "heightmap.cuh"
+#include "terrain/heightmap.cuh"
+
+namespace som {
 
 struct WheelContact {
   float center_height;  // height of the wheel center when the wheel rests on the terrain [m]
@@ -56,3 +58,5 @@ __host__ __device__ inline WheelContact wheel_contact(const HeightMap& m, float 
 
   return {center_height, contact_angle, all_in_bounds};
 }
+
+}  // namespace som
