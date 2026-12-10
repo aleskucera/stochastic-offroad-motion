@@ -18,6 +18,12 @@ enable_testing()
 add_library(som INTERFACE)
 target_include_directories(som INTERFACE src)
 
+# OpenMP is optional: with it, settle_batch_cpu uses every core; without it, one.
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(som INTERFACE OpenMP::OpenMP_CXX)
+endif()
+
 # Builds tests/test_<name>.cpp with the C++ compiler and registers it as the test <name>.
 function(som_add_test name)
   add_executable(test_${name} tests/test_${name}.cpp)
@@ -39,8 +45,23 @@ if(CMAKE_CUDA_COMPILER)
   add_library(som_cuda src/settle/settle_kernel.cu)
   target_link_libraries(som_cuda PUBLIC som)
 
+  # The .cu files are compiled by nvcc, which needs the OpenMP flag separately: the tests and
+  # the benchmark run settle_batch_cpu too.
+  find_package(OpenMP COMPONENTS CUDA)
+  if(OpenMP_CUDA_FOUND)
+    target_link_libraries(som_cuda PUBLIC OpenMP::OpenMP_CUDA)
+  endif()
+
   # The file ends in .cu so that nvcc compiles it: it uses the GPU interface.
   add_executable(test_settle_cuda tests/test_settle_cuda.cu)
   target_link_libraries(test_settle_cuda PRIVATE som_cuda)
   add_test(NAME settle_cuda COMMAND test_settle_cuda)
+
+  # A timing program, run by hand: ./build/bench_settle. It is built with full optimization
+  # whatever the build type, because a timing of unoptimized code says nothing. It borrows the
+  # robots and the terrain from the tests.
+  add_executable(bench_settle bench/bench_settle.cu)
+  target_link_libraries(bench_settle PRIVATE som_cuda)
+  target_include_directories(bench_settle PRIVATE tests)
+  target_compile_options(bench_settle PRIVATE -O3)
 endif()
