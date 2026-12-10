@@ -2,6 +2,8 @@
 
 #include <cmath>
 
+#include "platform.cuh"
+
 struct HeightMap {
   const float* h;      // nx * ny heights; the cell at (ix, iy) is h[iy * nx + ix]
   int nx, ny;          // number of cells along x and along y
@@ -48,11 +50,4 @@ __host__ __device__ inline HeightSample sample_height(const HeightMap& m, float 
   float height = (1.0f - ty) * lin_interp_iy_lo + ty * lin_interp_iy_hi;
 
   return {height, in_bounds};
-}
-
-__global__ void sample_height_kernel(HeightMap map, const float* x, const float* y,
-                                     HeightSample* out, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;  // the last block usually has more threads than remaining points
-  out[i] = sample_height(map, x[i], y[i]);
 }
