@@ -40,6 +40,7 @@ endfunction()
 som_add_test(heightmap)
 som_add_test(wheel)
 som_add_test(settle)
+som_add_test(settle_summary)
 
 # CUDA is optional: the shared math and the tests above build with a C++ compiler alone.
 include(CheckLanguage)
