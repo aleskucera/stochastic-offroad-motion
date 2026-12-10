@@ -28,7 +28,33 @@ Each question has to be answerable in four combinations:
   the probabilistic ones are checked against.
 - **CPU and GPU are one copy of the math.** Every function is `__host__ __device__` in a shared
   header. Only the outer layer differs: a loop on the CPU, a kernel with one thread per
-  placement on the GPU. The CPU build must work without the CUDA toolkit.
+  placement on the GPU. The CPU build works without the CUDA toolkit.
+
+### How it will be used
+
+The library knows nothing about ROS. A node that owns a map creates one object at startup and
+then queries it:
+
+```cpp
+som::Settler settler(robot, settings, max_cells, max_placements, som::Backend::Gpu);
+settler.set_map(map);                    // whenever the mapper publishes a new map
+settler.settle(placements, n, results);  // whenever the planner has poses to check
+```
+
+- **In:** the map (heights, grid size, corner, cell size; the probabilistic mode adds a variance
+  per cell) and placements, either a list of the planner's own candidates or a grid over the map
+  and all headings.
+- **Out, per placement:** not every rest, but one summary: the body height, the signed range of
+  roll and of pitch over all the rests, the smallest clearance under the body, how far the robot
+  can rock, whether the refinement settled, and the valid and in-bounds flags. The probabilistic
+  mode gives mean and variance of these, and the probability of exceeding limits that the user
+  supplies. What counts as a failure is the user's decision, not the library's.
+- **Where the results live:** both a call that copies them to host memory and one that leaves
+  them in device memory for a planner that runs on the GPU. The device layout is then part of
+  the interface, so the result struct holds only floats and ints.
+- **Unmeasured cells are the mapper's job.** Every cell must hold a finite height; the mapper
+  fills holes before the map gets here. In the probabilistic mode a filled cell should carry a
+  large variance, which is how "this ground was guessed" reaches the failure probability.
 
 ## Model
 
@@ -40,42 +66,91 @@ Each question has to be answerable in four combinations:
 - A rigid body stands on three wheels. A robot with `n` wheels has `n - 2` rests on uneven
   ground and can rock between them.
 
+## Layout
+
+Everything is in `namespace som`.
+
+```
+src/
+  common/    platform.cuh, pose.cuh              used by every part; no robot, no terrain
+  terrain/   heightmap.cuh
+  robot/     robot.cuh, wheel.cuh
+  settle/    settle.cuh, settle_cpu.hpp, settle_kernel.cuh, settle_kernel.cu
+tests/       one test program per part, and test_helpers.hpp with the shared robots and terrains
+bench/       timing programs, run by hand
+```
+
+- `.cuh` is shared math or the GPU interface, `.cu` is compiled by `nvcc`, `.hpp` and `.cpp` are
+  CPU only.
+- CMake: the header-only target `som`, the GPU library `som_cuda`. CUDA and OpenMP are both
+  optional. The build type is Release unless another is given.
+
 ## Done
 
-Deterministic settle, running on the CPU, with tests against closed forms:
+The deterministic settle, on the CPU and on the GPU:
 
-- `heightmap.cuh`: bilinear `sample_height`.
-- `wheel.cuh`: `wheel_contact`, the hub height of a wheel resting on the terrain.
-- `pose.cuh`: `body_to_map`.
-- `settle.cuh`: `body_rest_from_hub_heights`, `settle_on_three_wheels`, `wheel_gap`, and `settle`,
-  which returns every rest of the robot.
+- `terrain/heightmap.cuh`: bilinear `sample_height`.
+- `robot/wheel.cuh`: `wheel_contact`, the hub height of a wheel resting on the terrain.
+- `common/pose.cuh`: `body_to_map`.
+- `settle/settle.cuh`: `body_rest_from_hub_heights`, `settle_on_three_wheels`, `wheel_gap`, and
+  `settle`, which returns every rest of the robot. Each rest carries `last_step`, how far the
+  pose moved in the final round, so that a rest that did not settle can be rejected.
+- `settle/settle_cpu.hpp`: `settle_batch_cpu`, a loop over placements, on all cores with OpenMP.
+- `settle/settle_kernel.cuh`: the GPU side in layers, so that a caller who settles repeatedly
+  allocates once: buffers, transfers, and `settle_launch`, which only starts the kernel on a
+  stream and can go into a CUDA graph. `settle_batch_cuda` does everything in one call.
+
+Tests: closed forms and properties for the math (`test_heightmap`, `test_wheel`, `test_settle`),
+and `test_settle_cuda`, which compares the GPU with the CPU for three robots on two terrains.
+
+### Measured
+
+`bench/bench_settle.cu`, 10,000 placements, 16 rim samples per side, 6 rounds, on a laptop
+(Core Ultra 7 155H, RTX A500). "GPU" is a planner cycle on existing buffers: upload the
+placements, launch, wait, download.
+
+| Robot      | CPU, 1 thread | CPU, 22 threads | GPU    |
+|------------|---------------|-----------------|--------|
+| Helhest    | 126 ms        | 19 ms           | 1.6 ms |
+| Taros      | 533 ms        | 77 ms           | 5.1 ms |
+| Six wheels | 2730 ms       | 385 ms          | 23 ms  |
+
+Allocating the buffers once saves 0.3 to 0.9 ms per call. The numbers move by 20% and more with
+the temperature of the machine.
 
 ## Next
 
-### 1. Finish the deterministic settle
+### 1. The planner's output of the deterministic settle
 
-- A header that defines `__host__` and `__device__` away when the compiler is not `nvcc`, and
-  kernels moved out of the shared headers (`sample_height_kernel` is still in `heightmap.cuh`).
-  The tests then build with a plain C++ compiler.
-- The first kernel: settle over a batch of placements, with its CPU loop. A test that GPU and
-  CPU agree within a small tolerance (`sinf` and `cosf` can differ in the last bit), and a
-  timing run of both.
+- **The summary.** A function that reduces `Settle` to what a planner wants (see "How it will be
+  used"): signed ranges of roll and pitch over the rests, the rocking gap, the largest
+  `last_step`, the flags. One invalid rest makes the placement invalid. The kernel writes the
+  summary directly.
+- **Clearance.** Points on the underside of the body, added to `Robot`. For each rest, place them
+  with `body_to_map`, subtract the terrain height under each, keep the smallest. A negative
+  clearance means the body rests on the ground and the wheel-based pose is wrong: the placement
+  is reported as failed, not as a pose.
 - One host-side check that rejects a bad robot or bad settings before anything reaches a
   kernel: wheel count, radius, `n_rounds >= 1`, at least one usable wheel triple.
-- Functions that build the Helhest and Taros robot descriptions.
+- Functions that build the Helhest and Taros robot descriptions (today they live in the tests).
 - A test file for `body_to_map` alone.
 
-### 2. Decisions before the probabilistic settle
+### 2. The `Settler` object
 
-- **Which rest is the real one.** The center of mass picks it. Should the probabilistic settle
-  carry all rests, or one?
-- **What the planner needs besides the pose.** Candidates: tilt against a limit, the wheel gaps,
-  and the clearance between the terrain and the underside of the body. The last is not modeled:
-  the robot can now rest with a rock through its belly.
+The interface sketched above, on top of the existing layers: it owns the buffers, takes the
+backend (CPU or GPU) at construction, and offers results on the host or on the device. This is
+what goes into `include/som/`. With it: a CUDA graph around `settle_launch`, and pinned host
+memory for the transfers, if the timing asks for them.
+
+### 3. Decisions before the probabilistic settle
+
+- **Which rest is the real one.** For the deterministic output this is settled: the planner gets
+  the worst case over all rests. Open for the probabilistic settle: carry every rest, or fold
+  over the choice between them.
 - **Correlation between cells.** Are the cell heights independent, or does the map carry
   correlations between neighbors?
 
-### 3. Probabilistic settle
+### 4. Probabilistic settle
 
 1. Heightmap with a variance per cell; `sample_height` returns mean and variance.
 2. Wheel contact as the maximum of uncertain candidates: the Clark fold over the fixed rim
@@ -84,6 +159,7 @@ Deterministic settle, running on the CPU, with tests against closed forms:
    through to height, roll and pitch.
 4. The choice between rests is itself uncertain when the gaps are small. Open: how to extend
    the fold to that switch.
+5. The probability of exceeding the user's roll and pitch limits, from those distributions.
 
 Checks:
 
@@ -92,17 +168,17 @@ Checks:
 - **Zero variance.** On a map without uncertainty, the probabilistic settle must return the
   deterministic result. Fold formulas divide by a standard deviation, so this case needs care.
 
-### 4. Simulation
+### 5. Simulation
 
 - A motion model: how a placement changes in one time step, given wheel speeds and steering
   angles. Open: wheel slip, and whether the terrain tilt affects the motion.
 - Rollouts: one thread per command sequence, stepping the placement and settling at each step.
 - How the pose distribution at one step feeds into the next.
 
-### 5. Interface
+### 6. Python binding
 
-How the planner calls the library: C++, Python bindings, or both. This decides how memory for
-maps and results is owned and passed.
+The planner code that will use this is Python, so a binding matters, but it waits until the C++
+interface has settled.
 
 ## Known limits and later optimizations
 
@@ -111,9 +187,24 @@ maps and results is owned and passed.
 - `settle_on_three_wheels` stops as invalid when a round finds no pose. The first round places
   the hubs as if the body were level, so a rest that exists only for the tilted body can be
   reported as invalid. The error is on the safe side.
+- **The refinement does not always settle.** A tilted body pulls its hubs inward. Beside a wall
+  or a curb edge a wheel can then lose, and regain, its hold on the edge from one round to the
+  next, and the pose swings between two values forever; the true rest lies between them. With
+  16 rim samples and 6 rounds, about 1% of random placements beside a 3 m wall swing by 0.1 to
+  1.3 (meters or radians), and about 1% of Helhest placements among 15 cm curbs are still
+  moving by more than 1 mm. On smooth and on rough ground without edges it always settles.
+  `last_step` reports it; a threshold of 0.001 separates the cases. Damping the rounds does not
+  cure the swinging and slows ordinary convergence. A proper solve for these cases is open.
+- **Rim sampling limits the accuracy** more than the number of rounds does. Against 512 samples
+  per side, 16 samples are off by about 0.2 mm on smooth ground and by 2 to 3 mm (up to 18 mm)
+  on ground with 3 cm of noise per cell; 64 samples are about five times closer.
+- The order of two rests with equal gaps is not defined: the CPU and the GPU can return them
+  either way. The GPU test sees this for Taros and for the six-wheel robot, in up to 2 of 4000
+  placements.
 - With more than four wheels, `settle` can return the same pose several times (a body resting
   on a whole row of wheels), and it settles every triple: 4 for four wheels, 18 for six in two
-  rows. One cheap level round could find the rests first, so that only those are refined.
+  rows. Six wheels cost about 15 times as much as three. One cheap level round could find the
+  rests first, so that only those are refined.
 - Speed ideas not yet needed: a precomputed map of wheel-center heights, the sines and cosines
   of the body pose computed once per round instead of once per wheel, the usable wheel triples
   listed once per robot on the host.
