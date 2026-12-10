@@ -126,35 +126,77 @@ void test_order() {
   check_flag("orders with a different summary", different, 0);
 }
 
-// TEST 3: valid. A placement is valid only if every rest is real: marked valid, and with no
-// wheel clearly under the ground.
+// TEST 3: valid, and which candidates count.
+// settle hands over n - 2 candidates. One with no pose at all makes the placement invalid. One
+// with a pose that puts a wheel under the ground is not a rest and is skipped: nothing about it
+// may reach the summary. At least one real rest must be left.
 void test_valid() {
-  printf("summary: valid\n");
+  printf("summary: valid, and which candidates count\n");
   const Robot robot = with_limits(TAROS, WIDE);
 
+  // No pose at all, in either slot
   Settle rests = two_rests();
   rests.rest[1].rest.valid = false;
-  check_flag("second rest invalid", summarize_settle(rests, robot).valid, 0);
+  check_flag("second candidate has no pose", summarize_settle(rests, robot).valid, 0);
   check_flag("  and then not feasible", summarize_settle(rests, robot).feasible, 0);
-
   rests = two_rests();
   rests.rest[0].rest.valid = false;
-  check_flag("first rest invalid", summarize_settle(rests, robot).valid, 0);
+  check_flag("first candidate has no pose", summarize_settle(rests, robot).valid, 0);
 
-  // A gap of zero up to rounding is a wheel that touches the ground
+  // A gap of zero up to rounding is a wheel that touches the ground: still a rest
   rests = two_rests();
   rests.gap[1] = -1e-6f;
-  check_flag("gap of -0.001 mm", summarize_settle(rests, robot).valid, 1);
+  check_value("gap of -0.001 mm: still counted", summarize_settle(rests, robot).z_min, 1.0f);
   rests.gap[1] = MIN_REAL_GAP / 2;
-  check_flag("gap half way to the limit", summarize_settle(rests, robot).valid, 1);
-  rests.gap[1] = MIN_REAL_GAP * 2;
-  check_flag("gap twice the limit", summarize_settle(rests, robot).valid, 0);
-  check_flag("  and then not feasible", summarize_settle(rests, robot).feasible, 0);
+  check_value("gap half way to the limit: counted", summarize_settle(rests, robot).z_min, 1.0f);
+  check_flag("the limit is below zero", MIN_REAL_GAP < 0.0f, true);
 
+  // The second candidate puts a wheel under the ground. It is off the map and did not settle,
+  // too, so every one of its numbers would show if it leaked into the summary.
+  rests = two_rests();
+  rests.gap[1] = MIN_REAL_GAP * 2;
+  rests.rest[1].in_bounds = false;
+  rests.rest[1].last_step = 0.5f;
+  SettleSummary got = summarize_settle(rests, robot);
+  printf("  second candidate is not a rest\n");
+  check_flag("  valid", got.valid, 1);
+  check_value("  z_min", got.z_min, 1.2f);
+  check_value("  z_max", got.z_max, 1.2f);
+  check_value("  roll_min", got.roll_min, -0.10f);
+  check_value("  roll_max", got.roll_max, -0.10f);
+  check_value("  pitch_min", got.pitch_min, 0.20f);
+  check_value("  pitch_max", got.pitch_max, 0.20f);
+  check_value("  clearance", got.clearance, 0.15f);
+  check_value("  rocking_gap", got.rocking_gap, 0.05f);
+  check_value("  last_step", got.last_step, 1e-6f);
+  check_flag("  in_bounds", got.in_bounds, 1);
+  check_flag("  feasible", got.feasible, 1);
+
+  // A limit that only the skipped candidate breaks does not count against the placement
+  Limits limits = WIDE;
+  limits.roll_max = 0.0f;  // the skipped candidate has roll 0.30, the real rest -0.10
+  check_flag("  a limit only it would break: feasible",
+             summarize_settle(rests, with_limits(TAROS, limits)).feasible, 1);
+
+  // The same with the first candidate skipped
   rests = two_rests();
   rests.gap[0] = MIN_REAL_GAP * 2;
-  check_flag("the same in the first rest", summarize_settle(rests, robot).valid, 0);
-  check_flag("the limit is below zero", MIN_REAL_GAP < 0.0f, true);
+  got = summarize_settle(rests, robot);
+  check_flag("first candidate is not a rest: valid", got.valid, 1);
+  check_value("  z_max", got.z_max, 1.0f);
+  check_value("  rocking_gap", got.rocking_gap, 0.02f);
+
+  // No real rest left
+  rests.gap[1] = MIN_REAL_GAP * 2;
+  got = summarize_settle(rests, robot);
+  check_flag("no candidate is a rest: valid", got.valid, 0);
+  check_flag("  feasible", got.feasible, 0);
+
+  // Not a rest and no pose together: the missing pose still decides
+  rests = two_rests();
+  rests.gap[0] = MIN_REAL_GAP * 2;
+  rests.rest[1].rest.valid = false;
+  check_flag("one not a rest, one without a pose", summarize_settle(rests, robot).valid, 0);
 }
 
 // TEST 4: in_bounds and last_step are reported, not judged. A placement off the map, or one
@@ -363,7 +405,7 @@ void test_settle_bump() {
 
 // TEST 9: no rest at all, and one rest missing.
 void test_settle_invalid() {
-  printf("summary through settle: a cliff and a hole\n");
+  printf("summary through settle: a cliff and a drop under one wheel\n");
   const Robot robot = with_limits(with_belly(TAROS, TAROS_BELLY), ROOMY);
 
   // A cliff across the robot: no triple of wheels has a rest
@@ -371,15 +413,104 @@ void test_settle_invalid() {
   SettleSummary got = summarize_settle(settle(map, robot, PLACEMENT, FINE), robot);
   check_flag("cliff: valid", got.valid, 0);
   check_flag("cliff: feasible", got.feasible, 0);
-  check_flag("cliff: clearance is -infinity", got.clearance == -INFINITY, true);
 
-  // One wheel over a hole 2.4 m deep. The robot has a rest on the other three, but its second
-  // rest does not exist. Whether it would stand or tip into the hole depends on its center of
-  // mass, which the model does not have, so the placement is rejected: the safe side.
+  // The ground under one wheel is 2.4 m lower: measured ground, such as a ditch or a ledge, not
+  // a cell without data. The robot has a rest on the other three wheels, but its second rest
+  // does not exist. Whether it would stand or tip over the edge depends on its center of mass,
+  // which the model does not have, so the placement is rejected: the safe side.
   fill_under_front_left(GROUND - 2.4f);
   got = summarize_settle(settle(map, robot, PLACEMENT, FINE), robot);
-  check_flag("hole: valid", got.valid, 0);
-  check_flag("hole: feasible", got.feasible, 0);
+  check_flag("drop: valid", got.valid, 0);
+  check_flag("drop: feasible", got.feasible, 0);
+}
+
+// TEST 10: six wheels on uneven ground, where the robot often has fewer than four rests.
+// For every placement, all 18 usable wheel triples are settled here, one by one, and those that
+// are real rests are summarized by hand: the ranges of their poses. The summary of settle must
+// give the same ranges and must be valid. settle keeps only four candidates; this checks that
+// they always include every different real rest, and that the others are left out.
+void test_settle_six_wheels() {
+  printf("summary through settle: six wheels, against every triple\n");
+  fill(bumps);
+  const Robot robot = with_limits(SIX, {-1.0f, 1.0f, -1.0f, 1.0f, 0.0f});
+  const SettleSettings settings = {70.0f * PI / 180.0f, 64, 12};
+
+  unsigned int state = 3;
+  auto random_between = [&](float low, float high) {
+    state = state * 1664525u + 1013904223u;
+    return low + (high - low) * ((state >> 8) / 16777216.0f);
+  };
+
+  const int n_placements = 300;
+  int invalid = 0;
+  int ranges_differ = 0;
+  int fewer_than_four = 0;
+  for (int i = 0; i < n_placements; ++i) {
+    // Far enough from the edges that every wheel is on the map
+    Placement placement = {};
+    placement.x = random_between(1.0f, 5.0f);
+    placement.y = random_between(4.0f, 6.0f);
+    placement.yaw = random_between(-PI, PI);
+
+    Settle candidates = settle(map, robot, placement, settings);
+    SettleSummary got = summarize_settle(candidates, robot);
+    int real_candidates = 0;
+    for (int slot = 0; slot < candidates.n_rests; ++slot) {
+      real_candidates += candidates.rest[slot].rest.valid && candidates.gap[slot] >= MIN_REAL_GAP;
+    }
+    fewer_than_four += real_candidates < 4;
+
+    float z_min = INFINITY, z_max = -INFINITY;
+    float roll_min = INFINITY, roll_max = -INFINITY;
+    float pitch_min = INFINITY, pitch_max = -INFINITY;
+    for (int a = 0; a < 6; ++a) {
+      for (int b = a + 1; b < 6; ++b) {
+        for (int c = b + 1; c < 6; ++c) {
+          Wheel wa = robot.wheels[a], wb = robot.wheels[b], wc = robot.wheels[c];
+          float det = (wb.x - wa.x) * (wc.y - wa.y) - (wc.x - wa.x) * (wb.y - wa.y);
+          if (fabsf(det) < 1e-6f) {
+            continue;  // three wheels of one row
+          }
+          TripleRest rest = settle_on_three_wheels(map, robot, placement, settings, {{a, b, c}});
+          if (!rest.rest.valid) {
+            continue;
+          }
+          float smallest_gap = INFINITY;
+          for (int other = 0; other < 6; ++other) {
+            if (other != a && other != b && other != c) {
+              smallest_gap =
+                  fminf(smallest_gap, wheel_gap(map, robot, placement, settings, rest, other));
+            }
+          }
+          if (smallest_gap < MIN_REAL_GAP) {
+            continue;
+          }
+          z_min = fminf(z_min, rest.rest.z);
+          z_max = fmaxf(z_max, rest.rest.z);
+          roll_min = fminf(roll_min, rest.rest.roll);
+          roll_max = fmaxf(roll_max, rest.rest.roll);
+          pitch_min = fminf(pitch_min, rest.rest.pitch);
+          pitch_max = fmaxf(pitch_max, rest.rest.pitch);
+        }
+      }
+    }
+
+    // Two real rests can be the same pose up to the gap limit of 1 mm over a 2 m robot
+    const float same = 2e-3f;
+    bool agree = fabsf(got.z_min - z_min) < same && fabsf(got.z_max - z_max) < same &&
+                 fabsf(got.roll_min - roll_min) < same && fabsf(got.roll_max - roll_max) < same &&
+                 fabsf(got.pitch_min - pitch_min) < same && fabsf(got.pitch_max - pitch_max) < same;
+    invalid += !got.valid;
+    ranges_differ += !agree;
+  }
+
+  check_flag("placements tried", n_placements, 300);
+  check_flag("invalid placements", invalid, 0);
+  check_flag("placements whose ranges differ", ranges_differ, 0);
+  // Without these the test would say nothing about skipped candidates
+  printf("  %-44s %d (want at least 30)  %s\n", "placements with fewer than four real rests",
+         fewer_than_four, fewer_than_four >= 30 ? "ok" : "FAIL");
+  failures += fewer_than_four < 30;
 }
 
 int main() {
@@ -392,6 +523,7 @@ int main() {
   test_settle_flat();
   test_settle_bump();
   test_settle_invalid();
+  test_settle_six_wheels();
 
   if (failures == 0) {
     printf("test_settle_summary: all checks passed\n");

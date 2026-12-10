@@ -4,7 +4,8 @@
 // is different on the GPU: the kernel and its thread index, the copies in and out, the buffers
 // and their reuse, and the size checks.
 //
-// "The same" means within a small tolerance, not bit for bit: sinf, cosf and asinf on the GPU can
+// What is compared is the SettleSummary of each placement, which is all the GPU returns. "The
+// same" means within a small tolerance, not bit for bit: sinf, cosf and asinf on the GPU can
 // differ from the CPU's in the last bit.
 
 #include <cmath>
@@ -109,172 +110,105 @@ const float TOLERANCE_WALL = 1e-4f;
 
 float tolerance = TOLERANCE_GENTLE;  // the one in use; set by each test
 
-// Equal, or closer than the tolerance. The equality comes first because a gap can be infinite,
+// Equal, or closer than the tolerance. The equality comes first because a value can be infinite,
 // and infinity minus infinity is not a number.
 bool close(float a, float b) { return a == b || fabsf(a - b) < tolerance; }
 
-bool same_rest(const TripleRest& a, const TripleRest& b) {
-  return a.in_bounds == b.in_bounds && a.rest.valid == b.rest.valid && close(a.rest.z, b.rest.z) &&
-         close(a.rest.roll, b.rest.roll) && close(a.rest.pitch, b.rest.pitch) &&
-         close(a.last_step, b.last_step);
-}
-
-enum Agreement {
-  SAME,          // every slot holds the same rest and the same gap
-  SAME_SWAPPED,  // the same rests and gaps, but two rests with equal gaps came in another order
-  DIFFERENT
-};
-
-// The rests are ranked by their gap. When two rests have gaps equal within rounding, the CPU and
-// the GPU may rank them either way, and both orders are right. So: the gaps must agree slot by
-// slot, and every rest of `a` must be found among the rests of `b` that have the same gap.
-Agreement compare(const Settle& a, const Settle& b) {
-  if (a.n_rests != b.n_rests) {
-    return DIFFERENT;
-  }
-  for (int slot = 0; slot < a.n_rests; ++slot) {
-    if (!close(a.gap[slot], b.gap[slot])) {
-      return DIFFERENT;
-    }
-  }
-
-  bool in_order = true;
-  for (int slot = 0; slot < a.n_rests; ++slot) {
-    in_order = in_order && same_rest(a.rest[slot], b.rest[slot]) &&
-               close(a.clearance[slot], b.clearance[slot]);
-  }
-  if (in_order) {
-    return SAME;
-  }
-
-  bool used[MAX_RESTS] = {};
-  for (int slot = 0; slot < a.n_rests; ++slot) {
-    bool found = false;
-    for (int other = 0; other < b.n_rests && !found; ++other) {
-      if (!used[other] && close(a.gap[slot], b.gap[other]) &&
-          same_rest(a.rest[slot], b.rest[other]) && close(a.clearance[slot], b.clearance[other])) {
-        used[other] = true;
-        found = true;
-      }
-    }
-    if (!found) {
-      return DIFFERENT;
-    }
-  }
-  return SAME_SWAPPED;
+// The summary does not depend on the order of the rests, so two summaries can be compared field
+// by field even when the CPU and the GPU ranked two equal rests differently.
+bool same(const SettleSummary& a, const SettleSummary& b) {
+  return close(a.z_min, b.z_min) && close(a.z_max, b.z_max) && close(a.roll_min, b.roll_min) &&
+         close(a.roll_max, b.roll_max) && close(a.pitch_min, b.pitch_min) &&
+         close(a.pitch_max, b.pitch_max) && close(a.clearance, b.clearance) &&
+         close(a.rocking_gap, b.rocking_gap) && close(a.last_step, b.last_step) &&
+         a.valid == b.valid && a.in_bounds == b.in_bounds && a.feasible == b.feasible;
 }
 
 struct Tally {
-  int same = 0;
-  int swapped = 0;
   int different = 0;
-  int valid_rests = 0;
-  int invalid_rests = 0;
-  int out_of_bounds = 0;  // placements with a rest not marked in bounds; an empty slot counts
+  int valid = 0;
+  int feasible = 0;
+  int in_bounds = 0;
+  int unsettled = 0;  // last_step above 1 mm
 };
 
-Tally compare_all(const std::vector<Settle>& cpu, const std::vector<Settle>& gpu) {
+Tally compare_all(const std::vector<SettleSummary>& cpu, const std::vector<SettleSummary>& gpu) {
   Tally tally;
   for (size_t i = 0; i < cpu.size(); ++i) {
-    Agreement agreement = compare(cpu[i], gpu[i]);
-    tally.same += agreement == SAME;
-    tally.swapped += agreement == SAME_SWAPPED;
-    tally.different += agreement == DIFFERENT;
-
-    bool out = false;
-    for (int slot = 0; slot < cpu[i].n_rests; ++slot) {
-      tally.valid_rests += cpu[i].rest[slot].rest.valid;
-      tally.invalid_rests += !cpu[i].rest[slot].rest.valid;
-      out = out || !cpu[i].rest[slot].in_bounds;
-    }
-    tally.out_of_bounds += out;
+    tally.different += !same(cpu[i], gpu[i]);
+    tally.valid += cpu[i].valid;
+    tally.feasible += cpu[i].feasible;
+    tally.in_bounds += cpu[i].in_bounds;
+    tally.unsettled += cpu[i].valid && cpu[i].last_step > 1e-3f;
   }
   return tally;
 }
+
+// Limits tight enough that the bumps break them at some placements and not at others, so that
+// `feasible` takes both values in every batch.
+const Limits TEST_LIMITS = {-0.12f, 0.12f, -0.12f, 0.12f, 0.10f};
 
 // ---------------------------------------------------------------------------------------------
 // The tests
 // ---------------------------------------------------------------------------------------------
 
-// TEST 1: the comparison itself, on results made by hand. A comparison that accepts everything
+// TEST 1: the comparison itself, on summaries made by hand. A comparison that accepts everything
 // would make every test below pass.
 void test_compare() {
   printf("TEST 1: the comparison tells equal from different\n");
   tolerance = TOLERANCE_GENTLE;
 
-  Settle a;
-  a.n_rests = 2;
-  a.rest[0] = {{1.0f, 0.1f, 0.2f, true}, true, 0.0f};
-  a.rest[1] = {{1.0f, -0.1f, 0.3f, true}, true, 0.0f};
-  a.gap[0] = 0.05f;
-  a.gap[1] = 0.05f;
-  a.clearance[0] = 0.2f;
-  a.clearance[1] = 0.1f;
+  SettleSummary a;
+  a.z_min = 1.0f;
+  a.z_max = 1.2f;
+  a.roll_min = -0.1f;
+  a.roll_max = 0.3f;
+  a.pitch_min = -0.4f;
+  a.pitch_max = 0.2f;
+  a.clearance = 0.07f;
+  a.rocking_gap = 0.05f;
+  a.last_step = 1e-6f;
+  a.valid = 1;
+  a.in_bounds = 1;
+  a.feasible = 1;
 
-  check_count("a result and itself", compare(a, a), SAME);
+  check_flag("a summary and itself", same(a, a), true);
 
-  Settle b = a;
-  b.rest[0].rest.z += 2e-6f;
-  check_count("a difference below the tolerance", compare(a, b), SAME);
+  SettleSummary b = a;
+  b.z_min += 2e-6f;
+  check_flag("a difference below the tolerance", same(a, b), true);
 
+  // Each float field in turn, off by a millimeter or a milliradian
+  float SettleSummary::* const floats[] = {
+      &SettleSummary::z_min,     &SettleSummary::z_max,       &SettleSummary::roll_min,
+      &SettleSummary::roll_max,  &SettleSummary::pitch_min,   &SettleSummary::pitch_max,
+      &SettleSummary::clearance, &SettleSummary::rocking_gap, &SettleSummary::last_step,
+  };
+  int float_fields_noticed = 0;
+  for (float SettleSummary::* field : floats) {
+    b = a;
+    b.*field += 1e-3f;
+    float_fields_noticed += !same(a, b);
+  }
+  check_count("float fields whose change is noticed", float_fields_noticed, 9);
+
+  int SettleSummary::* const flags[] = {&SettleSummary::valid, &SettleSummary::in_bounds,
+                                        &SettleSummary::feasible};
+  int flags_noticed = 0;
+  for (int SettleSummary::* field : flags) {
+    b = a;
+    b.*field = 0;
+    flags_noticed += !same(a, b);
+  }
+  check_count("flags whose change is noticed", flags_noticed, 3);
+
+  // Infinite values, as an invalid placement has
+  a.clearance = -INFINITY;
+  a.last_step = INFINITY;
+  check_flag("infinite values and themselves", same(a, a), true);
   b = a;
-  b.rest[1].rest.roll += 1e-3f;
-  check_count("a different roll", compare(a, b), DIFFERENT);
-
-  b = a;
-  b.rest[1].last_step = 0.3f;
-  check_count("a different last step", compare(a, b), DIFFERENT);
-
-  b = a;
-  b.rest[0].rest.valid = false;
-  check_count("a different valid flag", compare(a, b), DIFFERENT);
-
-  b = a;
-  b.rest[1].in_bounds = false;
-  check_count("a different in_bounds flag", compare(a, b), DIFFERENT);
-
-  b = a;
-  b.clearance[1] = 0.15f;
-  check_count("a different clearance", compare(a, b), DIFFERENT);
-
-  b = a;
-  b.gap[1] = 0.04f;
-  check_count("a different gap", compare(a, b), DIFFERENT);
-
-  b = a;
-  b.n_rests = 1;
-  check_count("a different number of rests", compare(a, b), DIFFERENT);
-
-  // Equal gaps: the two rests may come in either order
-  b = a;
-  b.rest[0] = a.rest[1];
-  b.rest[1] = a.rest[0];
-  b.clearance[0] = a.clearance[1];
-  b.clearance[1] = a.clearance[0];
-  check_count("equal gaps, rests swapped", compare(a, b), SAME_SWAPPED);
-
-  // A clearance must travel with its rest
-  b.clearance[0] = a.clearance[0];
-  b.clearance[1] = a.clearance[1];
-  check_count("rests swapped, clearances not", compare(a, b), DIFFERENT);
-
-  // Different gaps: the order is decided, so a swap is an error
-  Settle c = a;
-  c.gap[1] = 0.01f;
-  b = c;
-  b.rest[0] = c.rest[1];
-  b.rest[1] = c.rest[0];
-  check_count("different gaps, rests swapped", compare(c, b), DIFFERENT);
-
-  // The same rest twice in one result must not stand in for two different rests of the other
-  b = a;
-  b.rest[1] = a.rest[0];
-  check_count("one rest twice against two rests", compare(a, b), DIFFERENT);
-
-  // Infinite gaps, as a robot with three wheels has
-  a.n_rests = 1;
-  a.gap[0] = INFINITY;
-  check_count("infinite gap and itself", compare(a, a), SAME);
+  b.clearance = 0.0f;
+  check_flag("infinite against finite", same(a, b), false);
 }
 
 // TEST 2: settle_batch_cuda against settle_batch_cpu, for every robot on two terrains.
@@ -283,39 +217,40 @@ void test_one_shot(const char* robot_name, const Robot& robot, const char* terra
   printf("  %s, %s\n", robot_name, terrain_name);
   tolerance = has_wall ? TOLERANCE_WALL : TOLERANCE_GENTLE;
   std::vector<Placement> placements = random_placements(N_PLACEMENTS);
-  std::vector<Settle> cpu(N_PLACEMENTS);
-  std::vector<Settle> gpu(N_PLACEMENTS);
+  std::vector<SettleSummary> cpu(N_PLACEMENTS);
+  std::vector<SettleSummary> gpu(N_PLACEMENTS);
 
   settle_batch_cpu(map, robot, SETTINGS, placements.data(), cpu.data(), N_PLACEMENTS);
   bool ok = settle_batch_cuda(map, robot, SETTINGS, placements.data(), gpu.data(), N_PLACEMENTS);
   check_flag("    the GPU call succeeded", ok, true);
 
   Tally tally = compare_all(cpu, gpu);
-  printf(
-      "    same %d, same but swapped %d; rests valid %d, invalid %d; placements not fully in "
-      "bounds %d\n",
-      tally.same, tally.swapped, tally.valid_rests, tally.invalid_rests, tally.out_of_bounds);
+  printf("    of %d: valid %d, feasible %d, in bounds %d, unsettled %d\n", N_PLACEMENTS,
+         tally.valid, tally.feasible, tally.in_bounds, tally.unsettled);
   check_count("    placements that differ", tally.different, 0);
 
-  // The comparison is only worth something if the batch reaches the interesting cases
-  check_at_least("    placements fully in bounds", N_PLACEMENTS - tally.out_of_bounds, 1000);
-  check_at_least("    placements not fully in bounds", tally.out_of_bounds, 200);
+  // The comparison is only worth something if the batch reaches both values of every flag
+  check_at_least("    placements in bounds", tally.in_bounds, 1000);
+  check_at_least("    placements not in bounds", N_PLACEMENTS - tally.in_bounds, 200);
+  check_at_least("    feasible placements", tally.feasible, 200);
+  check_at_least("    valid but not feasible", tally.valid - tally.feasible, 200);
   if (has_wall) {
-    check_at_least("    invalid rests", tally.invalid_rests, 50);
+    check_at_least("    invalid placements", N_PLACEMENTS - tally.valid, 50);
   }
 }
 
 // Settles one batch through buffers that already exist, and checks it against the CPU.
-void check_run(const char* name, const SettleBuffers& buffers, const HeightMap& map, int n) {
+void check_run(const char* name, const SettleBuffers& buffers, const Robot& robot,
+               const HeightMap& map, int n) {
   std::vector<Placement> placements = random_placements(n);
-  std::vector<Settle> cpu(n);
-  std::vector<Settle> gpu(n);
-  settle_batch_cpu(map, TAROS, SETTINGS, placements.data(), cpu.data(), n);
+  std::vector<SettleSummary> cpu(n);
+  std::vector<SettleSummary> gpu(n);
+  settle_batch_cpu(map, robot, SETTINGS, placements.data(), cpu.data(), n);
 
   HeightMap device_map;
   bool ok = settle_upload_map(buffers, map, device_map) &&
             settle_upload_placements(buffers, placements.data(), n);
-  settle_launch(device_map, TAROS, SETTINGS, buffers.placements, buffers.results, n, 0);
+  settle_launch(device_map, robot, SETTINGS, buffers.placements, buffers.results, n, 0);
   ok = ok && cudaDeviceSynchronize() == cudaSuccess &&
        settle_download_results(buffers, gpu.data(), n);
 
@@ -327,7 +262,7 @@ void check_run(const char* name, const SettleBuffers& buffers, const HeightMap& 
 
 // TEST 3: the layers used the way a planner would: allocate once, then several maps and batches
 // of different sizes through the same buffers.
-void test_reused_buffers(const HeightMap& gentle, const HeightMap& raised,
+void test_reused_buffers(const Robot& robot, const HeightMap& gentle, const HeightMap& raised,
                          const HeightMap& plateau) {
   printf("TEST 3: one set of buffers, reused\n");
   tolerance = TOLERANCE_WALL;
@@ -337,22 +272,23 @@ void test_reused_buffers(const HeightMap& gentle, const HeightMap& raised,
   SettleBuffers buffers;
   check_flag("allocate", settle_buffers_allocate(buffers, NX * NY, capacity), true);
 
-  check_run("a full batch", buffers, gentle, capacity);
-  std::vector<Settle> before(capacity);
+  check_run("a full batch", buffers, robot, gentle, capacity);
+  std::vector<SettleSummary> before(capacity);
   settle_download_results(buffers, before.data(), capacity);
 
   // A smaller batch on a map that is higher everywhere. The kernel's threads come in whole
   // blocks, so there are more threads than placements; none of them may write a result past the
   // end of the batch. The results of the full batch must still be there, bit for bit.
-  check_run("a small batch", buffers, raised, small);
-  std::vector<Settle> after(capacity);
+  check_run("a small batch", buffers, robot, raised, small);
+  std::vector<SettleSummary> after(capacity);
   settle_download_results(buffers, after.data(), capacity);
-  bool untouched = memcmp(&before[small], &after[small], (capacity - small) * sizeof(Settle)) == 0;
+  bool untouched =
+      memcmp(&before[small], &after[small], (capacity - small) * sizeof(SettleSummary)) == 0;
   check_flag("    results past the batch are untouched", untouched, true);
-  bool replaced = memcmp(&before[0], &after[0], small * sizeof(Settle)) != 0;
+  bool replaced = memcmp(&before[0], &after[0], small * sizeof(SettleSummary)) != 0;
   check_flag("    results of the batch are new", replaced, true);
 
-  check_run("a single placement", buffers, plateau, 1);
+  check_run("a single placement", buffers, robot, plateau, 1);
 
   settle_buffers_free(buffers);
   check_flag("freed buffers are empty", buffers.heights == nullptr && buffers.capacity == 0, true);
@@ -360,14 +296,14 @@ void test_reused_buffers(const HeightMap& gentle, const HeightMap& raised,
 }
 
 // TEST 4: data that does not fit is refused, and an empty batch is not an error.
-void test_sizes(const HeightMap& map) {
+void test_sizes(const Robot& robot, const HeightMap& map) {
   printf("TEST 4: size checks and the empty batch\n");
   const int capacity = 10;
 
   SettleBuffers buffers;
   settle_buffers_allocate(buffers, NX * NY, capacity);
   std::vector<Placement> placements = random_placements(capacity + 1);
-  std::vector<Settle> results(capacity + 1);
+  std::vector<SettleSummary> results(capacity + 1);
   HeightMap device_map;
 
   check_flag("a map that fits exactly", settle_upload_map(buffers, map, device_map), true);
@@ -385,25 +321,26 @@ void test_sizes(const HeightMap& map) {
   settle_buffers_free(buffers);
 
   check_flag("an empty batch",
-             settle_batch_cuda(map, TAROS, SETTINGS, placements.data(), results.data(), 0), true);
+             settle_batch_cuda(map, robot, SETTINGS, placements.data(), results.data(), 0), true);
   check_flag("no CUDA error left behind", cudaGetLastError() == cudaSuccess, true);
 }
 
 int main() {
   std::vector<float> gentle_heights = make_heights(bumps);
+  std::vector<float> raised_heights = make_heights(raised_bumps);
   std::vector<float> plateau_heights = make_heights(bumps_and_plateau);
   const HeightMap gentle = {gentle_heights.data(), NX, NY, X_MIN, Y_MIN, CELL};
-  std::vector<float> raised_heights = make_heights(raised_bumps);
   const HeightMap raised = {raised_heights.data(), NX, NY, X_MIN, Y_MIN, CELL};
   const HeightMap plateau = {plateau_heights.data(), NX, NY, X_MIN, Y_MIN, CELL};
+
+  // With bellies and limits, so that the clearance and `feasible` are computed in the kernel
+  const Robot helhest = with_limits(with_belly(HELHEST, HELHEST_BELLY), TEST_LIMITS);
+  const Robot taros = with_limits(with_belly(TAROS, TAROS_BELLY), TEST_LIMITS);
+  const Robot six = with_limits(with_belly(SIX, TAROS_BELLY), TEST_LIMITS);
 
   test_compare();
 
   printf("TEST 2: the GPU agrees with the CPU\n");
-  // With bellies, so that the clearance is computed in the kernel too
-  const Robot helhest = with_belly(HELHEST, HELHEST_BELLY);
-  const Robot taros = with_belly(TAROS, TAROS_BELLY);
-  const Robot six = with_belly(SIX, TAROS_BELLY);
   test_one_shot("Helhest", helhest, "bumps", gentle, false);
   test_one_shot("Taros", taros, "bumps", gentle, false);
   test_one_shot("six wheels", six, "bumps", gentle, false);
@@ -411,8 +348,8 @@ int main() {
   test_one_shot("Taros", taros, "bumps and plateau", plateau, true);
   test_one_shot("six wheels", six, "bumps and plateau", plateau, true);
 
-  test_reused_buffers(gentle, raised, plateau);
-  test_sizes(gentle);
+  test_reused_buffers(taros, gentle, raised, plateau);
+  test_sizes(taros, gentle);
 
   printf(failures == 0 ? "\nall checks passed\n" : "\n%d checks FAILED\n", failures);
   return failures == 0 ? 0 : 1;

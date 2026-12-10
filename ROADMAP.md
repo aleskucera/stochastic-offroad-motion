@@ -63,8 +63,10 @@ settler.settle(placements, n, results);  // whenever the planner has poses to ch
 - A wheel is a thin upright disc. It does not lean when the body rolls.
 - Body frame: x forward, y left, z up. Rotation order yaw, pitch, roll. A nose-up body has
   negative pitch.
-- A rigid body stands on three wheels. A robot with `n` wheels has `n - 2` rests on uneven
-  ground and can rock between them.
+- A rigid body stands on three wheels. A robot with `n` wheels has at most `n - 2` rests on
+  uneven ground and can rock between them. It has fewer when a wheel cannot reach the ground in
+  any rest: on gentle bumps, a quarter of the placements of a six-wheel robot have only two or
+  three.
 
 ## Layout
 

@@ -81,7 +81,7 @@ void bench(const char* robot_name, const Robot& robot, const HeightMap& map, int
       placement.steer[w] = random_between(-0.5f, 0.5f);
     }
   }
-  std::vector<Settle> results(n);
+  std::vector<SettleSummary> results(n);
 
   auto settle_on_cpu = [&] {
     settle_batch_cpu(map, robot, SETTINGS, placements.data(), results.data(), n);
@@ -136,7 +136,7 @@ int main() {
 
   // The first GPU call of a program sets up the device and is far slower than the rest
   Placement warm_up = {10.0f, 10.0f, 0.0f, {}};
-  Settle unused;
+  SettleSummary unused;
   settle_batch_cuda(map, TAROS, SETTINGS, &warm_up, &unused, 1);
 
   printf("settle: %d x %d map, %d rim samples per side, %d rounds, median of %d runs\n", NX, NY,

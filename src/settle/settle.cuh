@@ -232,13 +232,14 @@ const float MIN_HUB_TRIANGLE_DET = 1e-6f;
 //
 // A rigid body stands on three wheels. A triple of wheels is a rest if no other wheel would be
 // under the ground, that is, if the smallest gap among the wheels it leaves out is not negative.
-// On uneven ground a robot with n wheels has n - 2 such triples and can rock between them; on a
-// plane they all describe the same pose.
+// On uneven ground a robot with n wheels has at most n - 2 such triples and can rock between
+// them; on a plane they all describe the same pose. It has fewer when a wheel cannot reach the
+// ground in any rest, as a middle wheel of a six-wheel robot over a dip.
 //
 // Every triple is settled and scored by that smallest gap, and the n - 2 best are returned, best
 // first. Taking the best n - 2, and not those with a gap >= 0, needs no tolerance on flat ground,
-// where every gap is zero up to rounding. A returned rest is real only if its `valid` flag is set
-// and its gap is not clearly negative.
+// where every gap is zero up to rounding. A returned candidate is a real rest only if its `valid`
+// flag is set and its gap is not clearly negative; summarize_settle draws that line.
 //
 // With three wheels nothing is left out: one rest is returned and its gap is INFINITY.
 //

@@ -1,10 +1,12 @@
 #pragma once
 
-#include "settle/settle.cuh"
+#include "settle/settle_summary.cuh"
 
 namespace som {
 
-// The settle on the GPU, in layers. A caller that settles repeatedly keeps the buffers and uses
+// The settle on the GPU, in layers. The result of each placement is its SettleSummary; the rests
+// behind it stay on the device and are not returned.
+// A caller that settles repeatedly keeps the buffers and uses
 // the layers directly; settle_batch_cuda at the end does everything in one call.
 //
 //   1. buffers    allocate device memory once
@@ -16,11 +18,11 @@ namespace som {
 // Device memory for settling up to `capacity` placements on a map of up to `max_cells` cells.
 // Allocated once and reused; the addresses stay the same until the buffers are freed.
 struct SettleBuffers {
-  float* heights;         // device memory, max_cells floats
-  Placement* placements;  // device memory, capacity placements
-  Settle* results;        // device memory, capacity results
-  int max_cells;          // largest map that fits [cells]
-  int capacity;           // largest batch that fits [placements]
+  float* heights;          // device memory, max_cells floats
+  Placement* placements;   // device memory, capacity placements
+  SettleSummary* results;  // device memory, capacity results
+  int max_cells;           // largest map that fits [cells]
+  int capacity;            // largest batch that fits [placements]
 };
 
 // Returns false if the device memory could not be allocated; the buffers are then empty.
@@ -41,7 +43,7 @@ bool settle_upload_map(const SettleBuffers& buffers, const HeightMap& map, Heigh
 bool settle_upload_placements(const SettleBuffers& buffers, const Placement* placements, int n);
 
 // The kernel must have finished before this is called; see settle_launch.
-bool settle_download_results(const SettleBuffers& buffers, Settle* results, int n);
+bool settle_download_results(const SettleBuffers& buffers, SettleSummary* results, int n);
 
 // --- 3. Launch ----------------------------------------------------------------------------------
 
@@ -51,7 +53,7 @@ bool settle_download_results(const SettleBuffers& buffers, Settle* results, int 
 // Every pointer, and device_map.h, must be device memory that stays valid until the kernel has
 // finished. Does nothing if n is 0.
 void settle_launch(HeightMap device_map, Robot robot, SettleSettings settings,
-                   const Placement* device_placements, Settle* device_results, int n,
+                   const Placement* device_placements, SettleSummary* device_results, int n,
                    cudaStream_t stream);
 
 // --- All in one ---------------------------------------------------------------------------------
@@ -63,6 +65,6 @@ void settle_launch(HeightMap device_map, Robot robot, SettleSettings settings,
 // `map`, `placements` and `results` are host memory. Returns false if any step failed; the
 // results are then not valid.
 bool settle_batch_cuda(const HeightMap& map, const Robot& robot, const SettleSettings& settings,
-                       const Placement* placements, Settle* results, int n);
+                       const Placement* placements, SettleSummary* results, int n);
 
 }  // namespace som

@@ -690,13 +690,13 @@ void test_all_rests_cliff() {
   check_flag("second is invalid", got.rest[1].rest.valid, false);
 }
 
-// TEST 21: one wheel over a deep hole.
+// TEST 21: one wheel over a deep drop.
 // The rear right wheel of Taros has 5 m of air under it. Any triple that stands on it has no
 // pose, so only one rest exists: level on the other three wheels, with the fourth wheel hanging
 // 5 m above its ground. The second returned rest must be marked invalid, and the real one must
 // come first.
-void test_all_rests_one_wheel_over_hole() {
-  printf("all rests: Taros, one wheel over a hole\n");
+void test_all_rests_one_wheel_over_drop() {
+  printf("all rests: Taros, one wheel over a drop\n");
   const float ground = 1.5f;
   const float depth = 5.0f;
   const Placement placement = {3.0f, 5.0f, 0.0f, {}};
@@ -1125,7 +1125,7 @@ int main() {
   test_all_rests_six_wheels();
   test_all_rests_uneven();
   test_all_rests_cliff();
-  test_all_rests_one_wheel_over_hole();
+  test_all_rests_one_wheel_over_drop();
   test_all_rests_in_bounds();
   test_last_step_flat();
   test_last_step_is_the_change();

@@ -2,18 +2,18 @@
 
 namespace som {
 
-// Settles a batch of placements, one thread per placement.
+// Settles a batch of placements and summarizes each, one thread per placement.
 //
 // The map, the robot and the settings are small structs, copied to every thread. The heights
 // themselves are not copied: map.h points at the one shared copy in device memory.
 __global__ void settle_kernel(HeightMap map, Robot robot, SettleSettings settings,
-                              const Placement* placements, Settle* results, int n) {
+                              const Placement* placements, SettleSummary* results, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
 
   // Threads come in whole blocks, so the last block can have more threads than there is work
   if (i >= n) return;
 
-  results[i] = settle(map, robot, placements[i], settings);
+  results[i] = summarize_settle(settle(map, robot, placements[i], settings), robot);
 }
 
 // --- 1. Buffers ---------------------------------------------------------------------------------
@@ -25,7 +25,7 @@ bool settle_buffers_allocate(SettleBuffers& buffers, int max_cells, int capacity
   // && stops at the first allocation that fails
   bool ok = cudaMalloc(&buffers.heights, (size_t)max_cells * sizeof(float)) == cudaSuccess &&
             cudaMalloc(&buffers.placements, (size_t)capacity * sizeof(Placement)) == cudaSuccess &&
-            cudaMalloc(&buffers.results, (size_t)capacity * sizeof(Settle)) == cudaSuccess;
+            cudaMalloc(&buffers.results, (size_t)capacity * sizeof(SettleSummary)) == cudaSuccess;
   if (!ok) {
     settle_buffers_free(buffers);
   }
@@ -67,18 +67,18 @@ bool settle_upload_placements(const SettleBuffers& buffers, const Placement* pla
                     cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
-bool settle_download_results(const SettleBuffers& buffers, Settle* results, int n) {
+bool settle_download_results(const SettleBuffers& buffers, SettleSummary* results, int n) {
   if (n > buffers.capacity) {
     return false;
   }
-  return cudaMemcpy(results, buffers.results, (size_t)n * sizeof(Settle), cudaMemcpyDeviceToHost) ==
-         cudaSuccess;
+  return cudaMemcpy(results, buffers.results, (size_t)n * sizeof(SettleSummary),
+                    cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
 // --- 3. Launch ----------------------------------------------------------------------------------
 
 void settle_launch(HeightMap device_map, Robot robot, SettleSettings settings,
-                   const Placement* device_placements, Settle* device_results, int n,
+                   const Placement* device_placements, SettleSummary* device_results, int n,
                    cudaStream_t stream) {
   // A launch with zero blocks is an error, and there is nothing to do anyway
   if (n <= 0) return;
@@ -94,7 +94,7 @@ void settle_launch(HeightMap device_map, Robot robot, SettleSettings settings,
 // --- All in one ---------------------------------------------------------------------------------
 
 bool settle_batch_cuda(const HeightMap& map, const Robot& robot, const SettleSettings& settings,
-                       const Placement* placements, Settle* results, int n) {
+                       const Placement* placements, SettleSummary* results, int n) {
   SettleBuffers buffers;
   HeightMap device_map;
 
