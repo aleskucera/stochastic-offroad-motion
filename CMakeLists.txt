@@ -2,6 +2,12 @@ cmake_minimum_required(VERSION 3.24)
 
 project(stochastic_offroad_motion LANGUAGES CXX)
 
+# Optimized unless the caller asks for something else (cmake -DCMAKE_BUILD_TYPE=Debug). Without
+# a build type CMake would compile with no optimization at all.
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Debug, Release, RelWithDebInfo or MinSizeRel" FORCE)
+endif()
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
