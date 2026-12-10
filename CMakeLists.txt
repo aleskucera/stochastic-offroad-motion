@@ -16,6 +16,8 @@ check_language(CUDA)
 if(CMAKE_CUDA_COMPILER)
   enable_language(CUDA)
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -fmad=false")
+  add_library(som_cuda src/settle_kernel.cu)
+  target_include_directories(som_cuda PUBLIC src)
 endif()
 
 add_executable(test_heightmap tests/test_heightmap.cpp)

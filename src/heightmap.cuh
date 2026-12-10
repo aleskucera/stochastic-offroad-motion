@@ -4,6 +4,8 @@
 
 #include "platform.cuh"
 
+// Every cell must hold a finite height. The mapper fills unmeasured cells before the map gets
+// here; a NaN cell is not detected, and a wheel would silently sink past it.
 struct HeightMap {
   const float* h;      // nx * ny heights; the cell at (ix, iy) is h[iy * nx + ix]
   int nx, ny;          // number of cells along x and along y
