@@ -42,6 +42,7 @@ struct WheelTriple {
 
 struct Settle {
   TripleRest rest[MAX_RESTS];  // the poses the robot can rock between, best first
+  float clearance[MAX_RESTS];  // underside above the ground at each rest [m]; see body_clearance
   float gap[MAX_RESTS];        // smallest gap among the wheels each rest leaves out [m]
   int n_rests;                 // robot.n_wheels - 2
 };
@@ -193,6 +194,36 @@ __host__ __device__ inline float wheel_gap(const HeightMap& map, const Robot& ro
   return hub.z - contact.center_height;
 }
 
+// How far the underside of the body is above the ground when the body is in the given rest [m]:
+// the smallest height above the terrain among the belly's sample points, measured straight up.
+// Negative: the body would be in the ground, so the robot cannot stand on its wheels like this.
+// INFINITY if the robot has no belly.
+//
+// triple_rest.in_bounds is cleared if any sample point fell outside the map.
+__host__ __device__ inline float body_clearance(const HeightMap& map, const Robot& robot,
+                                                const Placement& placement,
+                                                TripleRest& triple_rest) {
+  BodyRest rest = triple_rest.rest;
+  BodyPose pose = {placement.x, placement.y, rest.z, placement.yaw, rest.pitch, rest.roll};
+  Belly belly = robot.belly;
+
+  float clearance = INFINITY;
+  for (int iy = 0; iy < belly.ny; ++iy) {
+    for (int ix = 0; ix < belly.nx; ++ix) {
+      // Evenly spread, with the first and the last point on the edges of the rectangle
+      float x = belly.x_min + (belly.x_max - belly.x_min) * ix / (belly.nx - 1);
+      float y = belly.y_min + (belly.y_max - belly.y_min) * iy / (belly.ny - 1);
+
+      Vec3 point = body_to_map(pose, {x, y, belly.z});
+      HeightSample ground = sample_height(map, point.x, point.y);
+      triple_rest.in_bounds = triple_rest.in_bounds && ground.in_bounds;
+
+      clearance = fminf(clearance, point.z - ground.height);
+    }
+  }
+  return clearance;
+}
+
 // Below this, three hubs count as lying on one line and cannot carry the body. It is twice the
 // area of the hub triangle [m^2]; on a real robot that is a few tenths.
 const float MIN_HUB_TRIANGLE_DET = 1e-6f;
@@ -210,6 +241,10 @@ const float MIN_HUB_TRIANGLE_DET = 1e-6f;
 // and its gap is not clearly negative.
 //
 // With three wheels nothing is left out: one rest is returned and its gap is INFINITY.
+//
+// Each returned rest also gets its clearance, the height of the body's underside above the
+// ground; see body_clearance. A rest with a negative clearance is a pose the wheels allow but the
+// body does not: the robot would lie on its belly there.
 __host__ __device__ inline Settle settle(const HeightMap& map, const Robot& robot,
                                          const Placement& placement,
                                          const SettleSettings& settings) {
@@ -263,6 +298,15 @@ __host__ __device__ inline Settle settle(const HeightMap& map, const Robot& robo
           }
         }
       }
+    }
+  }
+
+  // The clearance of the rests that were kept, measured once the ranking is final. An invalid
+  // rest has no pose to measure and gets the worst value.
+  for (int slot = 0; slot < result.n_rests; ++slot) {
+    result.clearance[slot] = -INFINITY;
+    if (result.rest[slot].rest.valid) {
+      result.clearance[slot] = body_clearance(map, robot, placement, result.rest[slot]);
     }
   }
 

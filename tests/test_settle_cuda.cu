@@ -140,7 +140,8 @@ Agreement compare(const Settle& a, const Settle& b) {
 
   bool in_order = true;
   for (int slot = 0; slot < a.n_rests; ++slot) {
-    in_order = in_order && same_rest(a.rest[slot], b.rest[slot]);
+    in_order = in_order && same_rest(a.rest[slot], b.rest[slot]) &&
+               close(a.clearance[slot], b.clearance[slot]);
   }
   if (in_order) {
     return SAME;
@@ -151,7 +152,7 @@ Agreement compare(const Settle& a, const Settle& b) {
     bool found = false;
     for (int other = 0; other < b.n_rests && !found; ++other) {
       if (!used[other] && close(a.gap[slot], b.gap[other]) &&
-          same_rest(a.rest[slot], b.rest[other])) {
+          same_rest(a.rest[slot], b.rest[other]) && close(a.clearance[slot], b.clearance[other])) {
         used[other] = true;
         found = true;
       }
@@ -207,6 +208,8 @@ void test_compare() {
   a.rest[1] = {{1.0f, -0.1f, 0.3f, true}, true, 0.0f};
   a.gap[0] = 0.05f;
   a.gap[1] = 0.05f;
+  a.clearance[0] = 0.2f;
+  a.clearance[1] = 0.1f;
 
   check_count("a result and itself", compare(a, a), SAME);
 
@@ -231,6 +234,10 @@ void test_compare() {
   check_count("a different in_bounds flag", compare(a, b), DIFFERENT);
 
   b = a;
+  b.clearance[1] = 0.15f;
+  check_count("a different clearance", compare(a, b), DIFFERENT);
+
+  b = a;
   b.gap[1] = 0.04f;
   check_count("a different gap", compare(a, b), DIFFERENT);
 
@@ -242,7 +249,14 @@ void test_compare() {
   b = a;
   b.rest[0] = a.rest[1];
   b.rest[1] = a.rest[0];
+  b.clearance[0] = a.clearance[1];
+  b.clearance[1] = a.clearance[0];
   check_count("equal gaps, rests swapped", compare(a, b), SAME_SWAPPED);
+
+  // A clearance must travel with its rest
+  b.clearance[0] = a.clearance[0];
+  b.clearance[1] = a.clearance[1];
+  check_count("rests swapped, clearances not", compare(a, b), DIFFERENT);
 
   // Different gaps: the order is decided, so a swap is an error
   Settle c = a;
@@ -386,12 +400,16 @@ int main() {
   test_compare();
 
   printf("TEST 2: the GPU agrees with the CPU\n");
-  test_one_shot("Helhest", HELHEST, "bumps", gentle, false);
-  test_one_shot("Taros", TAROS, "bumps", gentle, false);
-  test_one_shot("six wheels", SIX, "bumps", gentle, false);
-  test_one_shot("Helhest", HELHEST, "bumps and plateau", plateau, true);
-  test_one_shot("Taros", TAROS, "bumps and plateau", plateau, true);
-  test_one_shot("six wheels", SIX, "bumps and plateau", plateau, true);
+  // With bellies, so that the clearance is computed in the kernel too
+  const Robot helhest = with_belly(HELHEST, HELHEST_BELLY);
+  const Robot taros = with_belly(TAROS, TAROS_BELLY);
+  const Robot six = with_belly(SIX, TAROS_BELLY);
+  test_one_shot("Helhest", helhest, "bumps", gentle, false);
+  test_one_shot("Taros", taros, "bumps", gentle, false);
+  test_one_shot("six wheels", six, "bumps", gentle, false);
+  test_one_shot("Helhest", helhest, "bumps and plateau", plateau, true);
+  test_one_shot("Taros", taros, "bumps and plateau", plateau, true);
+  test_one_shot("six wheels", six, "bumps and plateau", plateau, true);
 
   test_reused_buffers(gentle, raised, plateau);
   test_sizes(gentle);

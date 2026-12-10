@@ -1,9 +1,9 @@
-// Tests for body_rest_from_hub_heights, settle_on_three_wheels, wheel_gap and settle, and for
-// last_step, the measure of whether the refinement settled. Every expected value comes from
-// geometry, not from another implementation: level ground, a tilted plane (where the rest pose
-// has a closed form), a step between the axles, one wheel on a bump, and properties that must
-// hold on any ground (every hub ends at the height its wheel asks for; no wheel of a rest is
-// under the ground; moving the world moves the result).
+// Tests for body_rest_from_hub_heights, settle_on_three_wheels, wheel_gap, body_clearance and
+// settle, and for last_step, the measure of whether the refinement settled. Every expected value
+// comes from geometry, not from another implementation: level ground, a tilted plane (where the
+// rest pose has a closed form), a step between the axles, one wheel on a bump, and properties
+// that must hold on any ground (every hub ends at the height its wheel asks for; no wheel of a
+// rest is under the ground; moving the world moves the result).
 //
 // Runs on the CPU: the functions are __host__ __device__, so the same code runs in a kernel.
 
@@ -871,6 +871,239 @@ void test_last_step_invalid() {
   check_flag("Taros across: slot 1 infinite", all.rest[1].last_step == INFINITY, true);
 }
 
+// ---------------------------------------------------------------------------------------------
+// body_clearance and the clearance of each rest
+// ---------------------------------------------------------------------------------------------
+
+// A belly that is not centered and not square, so that a swapped axis or a wrong sign puts its
+// corners somewhere else. Its sample points are 0.1 m apart in both directions: 17 along x from
+// -0.9 to 0.7, and 9 along y from -0.5 to 0.3. The body origin is one of them.
+const Belly TEST_BELLY = {-0.9f, 0.7f, -0.5f, 0.3f, -0.14f, 17, 9};
+
+// A placement whose body origin is the center of a map cell. Heading +x or +y, every sample
+// point of TEST_BELLY is then the center of a cell too, so the height under it is exactly that
+// cell's height.
+const float ON_CELL_X = 3.025f;
+const float ON_CELL_Y = 5.025f;
+
+const float SPIKE = 0.2f;  // [m]
+
+// Flat ground with one cell raised by SPIKE: the cell whose center is (x, y). The height falls
+// back to the ground level at the centers of the neighboring cells, 0.05 m away.
+void fill_spike(float ground, float x, float y) {
+  fill([&](float, float) { return ground; });
+  int ix = (int)lroundf((x - X_MIN) / CELL - 0.5f);
+  int iy = (int)lroundf((y - Y_MIN) / CELL - 0.5f);
+  heights[iy * NX + ix] = ground + SPIKE;
+}
+
+// A level body at a given height: the clearance can then be read off by hand.
+TripleRest level_rest(float z) { return {{z, 0.0f, 0.0f, true}, true, 0.0f}; }
+
+// TEST 27: a level body over flat ground. The underside is at z + belly.z.
+void test_clearance_level() {
+  printf("clearance: level body, flat ground\n");
+  const float ground = 0.4f;
+  const float z = 1.0f;
+  fill([&](float, float) { return ground; });
+  const Robot robot = with_belly(TAROS, TEST_BELLY);
+  const Placement placement = {ON_CELL_X, ON_CELL_Y, 0.0f, {}};
+
+  TripleRest rest = level_rest(z);
+  check_value("height above the ground", body_clearance(map, robot, placement, rest),
+              z + TEST_BELLY.z - ground);
+  check_flag("in bounds", rest.in_bounds, true);
+
+  rest = level_rest(z);
+  check_flag("no belly: infinite", body_clearance(map, TAROS, placement, rest) == INFINITY, true);
+  check_flag("no belly: in bounds kept", rest.in_bounds, true);
+
+  // Deep in the ground: the number is negative, not clamped
+  rest = level_rest(0.0f);
+  check_value("body in the ground", body_clearance(map, robot, placement, rest),
+              TEST_BELLY.z - ground);
+}
+
+// TEST 28: where the belly is. One raised cell lowers the clearance by its full height when it
+// is under a sample point, and not at all when it is one sample spacing outside the rectangle.
+// Every corner is tried, heading +x and heading +y, so the rectangle has to be in the right
+// place, the right way round, and turn with the body.
+void test_clearance_extent() {
+  printf("clearance: one raised cell under and beside the belly\n");
+  const float ground = 0.4f;
+  const float z = 1.0f;
+  const float clear = z + TEST_BELLY.z - ground;
+  const float step = 0.1f;  // the sample spacing
+  const Robot robot = with_belly(TAROS, TEST_BELLY);
+
+  struct Spot {
+    const char* name;
+    float x, y;   // in the body frame
+    bool inside;  // is it a sample point of the belly?
+  };
+  const Belly b = TEST_BELLY;
+  const Spot spots[] = {
+      {"origin", 0.0f, 0.0f, true},
+      {"front left corner", b.x_max, b.y_max, true},
+      {"front right corner", b.x_max, b.y_min, true},
+      {"rear left corner", b.x_min, b.y_max, true},
+      {"rear right corner", b.x_min, b.y_min, true},
+      {"ahead of the front edge", b.x_max + step, 0.0f, false},
+      {"behind the rear edge", b.x_min - step, 0.0f, false},
+      {"left of the left edge", 0.0f, b.y_max + step, false},
+      {"right of the right edge", 0.0f, b.y_min - step, false},
+      {"beyond the front left corner", b.x_max + step, b.y_max + step, false},
+  };
+
+  for (int quarter_turns = 0; quarter_turns < 2; ++quarter_turns) {
+    const Placement placement = {ON_CELL_X, ON_CELL_Y, quarter_turns * PI / 2, {}};
+    for (const Spot& spot : spots) {
+      // Body frame to map: heading +x keeps the axes; heading +y turns x into y and y into -x
+      float map_x = quarter_turns == 0 ? ON_CELL_X + spot.x : ON_CELL_X - spot.y;
+      float map_y = quarter_turns == 0 ? ON_CELL_Y + spot.y : ON_CELL_Y + spot.x;
+      fill_spike(ground, map_x, map_y);
+
+      TripleRest rest = level_rest(z);
+      char name[60];
+      snprintf(name, sizeof(name), "%s, %s", quarter_turns == 0 ? "+x" : "+y", spot.name);
+      check_value(name, body_clearance(map, robot, placement, rest),
+                  spot.inside ? clear - SPIKE : clear);
+    }
+  }
+}
+
+// TEST 29: the known limit. A raised cell halfway between two sample points is not seen: the
+// height falls back to the ground level before it reaches either of them. This is why the
+// spacing of the belly's samples should not be larger than the map's cell.
+void test_clearance_between_samples() {
+  printf("clearance: a raised cell between two sample points is not seen (known limit)\n");
+  const float ground = 0.4f;
+  const float z = 1.0f;
+  const Robot robot = with_belly(TAROS, TEST_BELLY);
+  const Placement placement = {ON_CELL_X, ON_CELL_Y, 0.0f, {}};
+
+  fill_spike(ground, ON_CELL_X + 0.05f, ON_CELL_Y);
+  TripleRest rest = level_rest(z);
+  check_value("spacing 0.1 m, cell 0.05 m", body_clearance(map, robot, placement, rest),
+              z + TEST_BELLY.z - ground);
+
+  // Twice as many samples: now one of them is on the raised cell
+  Belly dense = TEST_BELLY;
+  dense.nx = 2 * TEST_BELLY.nx - 1;
+  rest = level_rest(z);
+  check_value("spacing 0.05 m", body_clearance(map, with_belly(TAROS, dense), placement, rest),
+              z + TEST_BELLY.z - ground - SPIKE);
+}
+
+// TEST 30: a tilted body on a tilted plane, through settle.
+// The hubs are a constant height above the plane, r * sqrt(1 + g_wheel^2), so the body is
+// parallel to it. The underside is |belly.z| below the hub plane, measured along the body's
+// normal; straight up, two parallel planes that far apart are |belly.z| * sqrt(1 + a^2 + b^2)
+// apart. Roll and pitch are both at work here, and so is the z of the belly points.
+void test_clearance_plane() {
+  printf("clearance: tilted plane\n");
+  fill(plane);
+  const float steepness = sqrtf(1.0f + PLANE_A * PLANE_A + PLANE_B * PLANE_B);
+
+  for (float yaw : {0.0f, 0.5f, 2.0f}) {
+    const float g_f = PLANE_A * cosf(yaw) + PLANE_B * sinf(yaw);
+    const Robot robots[] = {with_belly(HELHEST, TEST_BELLY), with_belly(TAROS, TEST_BELLY)};
+    for (const Robot& robot : robots) {
+      Settle got = settle(map, robot, {3.0f, 5.0f, yaw, {}}, FINE);
+      const float want = robot.wheel_radius * sqrtf(1.0f + g_f * g_f) + TEST_BELLY.z * steepness;
+      for (int slot = 0; slot < got.n_rests; ++slot) {
+        char name[60];
+        snprintf(name, sizeof(name), "%d wheels, yaw %.1f, rest %d", robot.n_wheels, yaw, slot);
+        check_value(name, got.clearance[slot], want);
+      }
+    }
+  }
+}
+
+// TEST 31: settle fills in the clearance of every rest it returns.
+void test_clearance_in_settle() {
+  printf("clearance: from settle\n");
+  const float ground = 0.4f;
+  const Placement placement = {ON_CELL_X, ON_CELL_Y, 0.0f, {}};
+  const Robot robots[] = {with_belly(HELHEST, TEST_BELLY), with_belly(TAROS, TEST_BELLY),
+                          with_belly(SIX, TEST_BELLY)};
+
+  for (const Robot& robot : robots) {
+    const float clear = robot.wheel_radius + TEST_BELLY.z;
+    char name[60];
+
+    fill([&](float, float) { return ground; });
+    Settle flat = settle(map, robot, placement, FINE);
+    // A raised cell under the body origin, which no wheel stands on: the rest stays as it was,
+    // and only the clearance changes.
+    fill_spike(ground, ON_CELL_X, ON_CELL_Y);
+    Settle spiked = settle(map, robot, placement, FINE);
+
+    for (int slot = 0; slot < flat.n_rests; ++slot) {
+      snprintf(name, sizeof(name), "%d wheels, flat, rest %d", robot.n_wheels, slot);
+      check_value(name, flat.clearance[slot], clear);
+      snprintf(name, sizeof(name), "%d wheels, raised cell, rest %d", robot.n_wheels, slot);
+      check_value(name, spiked.clearance[slot], clear - SPIKE);
+      check_flag("  and the rest is still valid", spiked.rest[slot].rest.valid, true);
+    }
+  }
+
+  // A robot without a belly
+  Settle none = settle(map, TAROS, placement, FINE);
+  check_flag("no belly: rest 0 infinite", none.clearance[0] == INFINITY, true);
+  check_flag("no belly: rest 1 infinite", none.clearance[1] == INFINITY, true);
+
+  // The cliff of TEST 26: no rest, so nothing to measure
+  fill([](float x, float) { return x >= 3.65f ? 1.5f : -0.5f; });
+  Settle cliff = settle(map, with_belly(TAROS, TEST_BELLY), {3.65f, 5.0f, 0.0f, {}}, FINE);
+  check_flag("cliff: slot 0 is -infinity", cliff.clearance[0] == -INFINITY, true);
+  check_flag("cliff: slot 1 is -infinity", cliff.clearance[1] == -INFINITY, true);
+}
+
+// TEST 32: each clearance belongs to the rest in its own slot.
+// Taros with one wheel on a bump has two different rests, one pitched and one rolled, and the
+// low edge of the belly is at a different height in each. settle moves rests between slots while
+// it ranks them; a clearance measured too early, or for another slot, would not match.
+void test_clearance_follows_its_rest() {
+  printf("clearance: belongs to its rest\n");
+  const Robot robot = with_belly(TAROS, TEST_BELLY);
+  const Placement placement = {3.0f, 5.0f, 0.0f, {}};
+  fill_corner_bump(placement.x, placement.y, 1.0f, 1.0f, 0.4f, 0.1f);
+
+  Settle got = settle(map, robot, placement, FINE);
+  for (int slot = 0; slot < got.n_rests; ++slot) {
+    TripleRest rest = got.rest[slot];
+    char name[40];
+    snprintf(name, sizeof(name), "rest %d", slot);
+    check_value(name, got.clearance[slot], body_clearance(map, robot, placement, rest));
+  }
+  check_above("the two rests differ in clearance", fabsf(got.clearance[0] - got.clearance[1]),
+              1e-3f);
+}
+
+// TEST 33: a belly that reaches past the map edge clears in_bounds, even when every wheel is
+// inside. The heights out there are a guess, so the clearance is one too.
+void test_clearance_in_bounds() {
+  printf("clearance: in_bounds\n");
+  fill([](float, float) { return 0.4f; });
+  const float x_max = X_MIN + NX * CELL;
+
+  // The front wheels' rim samples end 0.6 m before the edge; the long nose ends 0.5 m past it
+  const Placement placement = {x_max - 2.0f, 5.0f, 0.0f, {}};
+  Belly nose = TEST_BELLY;
+  nose.x_max = 2.5f;
+
+  Settle inside = settle(map, with_belly(TAROS, TEST_BELLY), placement, FINE);
+  Settle outside = settle(map, with_belly(TAROS, nose), placement, FINE);
+  for (int slot = 0; slot < 2; ++slot) {
+    char name[60];
+    snprintf(name, sizeof(name), "belly inside the map, rest %d", slot);
+    check_flag(name, inside.rest[slot].in_bounds, true);
+    snprintf(name, sizeof(name), "nose past the edge, rest %d", slot);
+    check_flag(name, outside.rest[slot].in_bounds, false);
+  }
+}
+
 int main() {
   test_rest_by_hand();
   test_rest_round_trip();
@@ -898,6 +1131,13 @@ int main() {
   test_last_step_is_the_change();
   test_last_step_separates();
   test_last_step_invalid();
+  test_clearance_level();
+  test_clearance_extent();
+  test_clearance_between_samples();
+  test_clearance_plane();
+  test_clearance_in_settle();
+  test_clearance_follows_its_rest();
+  test_clearance_in_bounds();
 
   if (failures == 0) {
     printf("test_settle: all checks passed\n");

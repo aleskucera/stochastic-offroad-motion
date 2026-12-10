@@ -41,3 +41,13 @@ inline float bumps(float x, float y) {
 inline float bumps_and_plateau(float x, float y) {
   return bumps(x, y) + ((x > 4.5f && y > 5.5f) ? 3.0f : 0.0f);
 }
+
+// Undersides for the robots above, 0.14 to 0.15 m below the hubs and sampled every 0.1 m. The
+// robots themselves have no belly, so that the tests which do not care are not slowed down.
+const som::Belly HELHEST_BELLY = {-0.6f, 0.1f, -0.25f, 0.25f, -0.15f, 8, 6};
+const som::Belly TAROS_BELLY = {-0.9f, 0.9f, -0.5f, 0.5f, -0.14f, 19, 11};
+
+inline som::Robot with_belly(som::Robot robot, som::Belly belly) {
+  robot.belly = belly;
+  return robot;
+}
