@@ -38,4 +38,9 @@ if(CMAKE_CUDA_COMPILER)
 
   add_library(som_cuda src/settle/settle_kernel.cu)
   target_link_libraries(som_cuda PUBLIC som)
+
+  # The file ends in .cu so that nvcc compiles it: it uses the GPU interface.
+  add_executable(test_settle_cuda tests/test_settle_cuda.cu)
+  target_link_libraries(test_settle_cuda PRIVATE som_cuda)
+  add_test(NAME settle_cuda COMMAND test_settle_cuda)
 endif()

@@ -1,8 +1,9 @@
-// Tests for body_rest_from_hub_heights, settle_on_three_wheels, wheel_gap and settle. Every
-// expected value comes from geometry, not from another implementation: level ground, a tilted
-// plane (where the rest pose has a closed form), a step between the axles, one wheel on a bump,
-// and properties that must hold on any ground (every hub ends at the height its wheel asks for;
-// no wheel of a rest is under the ground; moving the world moves the result).
+// Tests for body_rest_from_hub_heights, settle_on_three_wheels, wheel_gap and settle, and for
+// last_step, the measure of whether the refinement settled. Every expected value comes from
+// geometry, not from another implementation: level ground, a tilted plane (where the rest pose
+// has a closed form), a step between the axles, one wheel on a bump, and properties that must
+// hold on any ground (every hub ends at the height its wheel asks for; no wheel of a rest is
+// under the ground; moving the world moves the result).
 //
 // Runs on the CPU: the functions are __host__ __device__, so the same code runs in a kernel.
 
@@ -11,10 +12,9 @@
 #include <cstdio>
 
 #include "settle/settle.cuh"
+#include "test_helpers.hpp"
 
 using namespace som;
-
-const float PI = 3.14159265358979f;
 
 // Not square and not at the world origin, so a swapped axis or a forgotten x_min shows up.
 // The map covers x from -1 to 7 and y from 2 to 8.
@@ -26,18 +26,7 @@ const float Y_MIN = 2.0f;   // [m]
 
 const float TOLERANCE = 2e-5f;  // [m] and [rad]
 
-// Helhest: two front wheels and one rear wheel. Wheel order: left, right, rear.
-const float HELHEST_HALF_TRACK = 0.365f;  // [m]
-const float HELHEST_REAR = 0.75f;         // [m] the rear wheel is this far behind the origin
-const Robot HELHEST = {
-    {{0.0f, HELHEST_HALF_TRACK}, {0.0f, -HELHEST_HALF_TRACK}, {-HELHEST_REAR, 0.0f}, {0.0f, 0.0f}},
-    3,
-    0.35f};
 const WheelTriple HELHEST_TRIPLE = {{0, 1, 2}};
-
-// Taros: four wheels, origin at the center. Wheel order: front left, front right, rear left,
-// rear right.
-const Robot TAROS = {{{1.0f, 0.75f}, {1.0f, -0.75f}, {-1.0f, 0.75f}, {-1.0f, -0.75f}}, 4, 0.39f};
 
 // Many rim samples and many rounds, so that neither limits the accuracy of a closed form.
 const SettleSettings FINE = {70.0f * PI / 180.0f, 512, 20};
@@ -58,11 +47,6 @@ void fill(Terrain terrain) {
       heights[iy * NX + ix] = terrain(center_x(ix), center_y(iy));
     }
   }
-}
-
-// Gentle bumps with no symmetry, for the tests that have no closed form.
-float bumps(float x, float y) {
-  return 0.10f * sinf(0.9f * x) + 0.08f * cosf(1.1f * y) + 0.05f * sinf(0.7f * x + 1.3f * y);
 }
 
 void check_rest(const char* name, BodyRest got, float want_z, float want_pitch, float want_roll,
@@ -444,16 +428,6 @@ void test_settle_in_bounds() {
 // wheel_gap and settle (every rest of the robot)
 // ---------------------------------------------------------------------------------------------
 
-// A rigid robot with six wheels in two rows: Taros with a middle axle. Wheel order: front left,
-// front right, middle left, middle right, rear left, rear right.
-const Robot SIX = {
-    {{1.0f, 0.75f}, {1.0f, -0.75f}, {0.0f, 0.75f}, {0.0f, -0.75f}, {-1.0f, 0.75f}, {-1.0f, -0.75f}},
-    6,
-    0.39f};
-
-const float TAROS_WHEELBASE = 2.0f;  // [m] also the distance between the outer axles of SIX
-const float TAROS_TRACK = 1.5f;      // [m]
-
 // Flat ground at `ground`, raised by `bump` under one corner of a robot that stands at (cx, cy)
 // heading +x. The corner is given by the signs of its wheel's x and y in the body frame. The
 // raised area starts well inside the wheel's reach, so that wheel stands on it completely, and
@@ -762,6 +736,141 @@ void test_all_rests_in_bounds() {
   check_flag("settle, all inside: rest 1", got.rest[1].in_bounds, true);
 }
 
+// ---------------------------------------------------------------------------------------------
+// last_step (whether the refinement settled)
+// ---------------------------------------------------------------------------------------------
+
+float largest_change(BodyRest a, BodyRest b) {
+  return std::max({fabsf(a.z - b.z), fabsf(a.roll - b.roll), fabsf(a.pitch - b.pitch)});
+}
+
+void check_value(const char* name, float got, float want) {
+  bool ok = got == want || fabsf(got - want) < TOLERANCE;
+  if (!ok) {
+    ++failures;
+  }
+  printf("  %-34s %9.6f (want %9.6f)  %s\n", name, got, want, ok ? "ok" : "FAIL");
+}
+
+void check_above(const char* name, float got, float limit) {
+  bool ok = got > limit;
+  if (!ok) {
+    ++failures;
+  }
+  printf("  %-34s %.2e (want above %.0e)  %s\n", name, got, limit, ok ? "ok" : "FAIL");
+}
+
+// TEST 23: last_step on level ground, where every round is known by hand.
+// The start is a level body at height 0. Round 1 lifts it to ground + radius and changes no
+// angle, so it moves by exactly that much. Round 2 finds the same pose again and moves by 0.
+void test_last_step_flat() {
+  printf("last_step: level ground\n");
+  const float ground = 0.4f;
+  fill([&](float, float) { return ground; });
+  const Placement placement = {3.0f, 5.0f, 0.6f, {}};
+  auto last_step = [&](const Robot& robot, int n_rounds) {
+    SettleSettings settings = {FINE.max_contact_angle, FINE.n_side, n_rounds};
+    return settle_on_three_wheels(map, robot, placement, settings, {{0, 1, 2}}).last_step;
+  };
+
+  check_flag("no round at all: infinite", last_step(HELHEST, 0) == INFINITY, true);
+  check_value("Helhest, 1 round", last_step(HELHEST, 1), ground + HELHEST.wheel_radius);
+  check_value("Taros, 1 round", last_step(TAROS, 1), ground + TAROS.wheel_radius);
+  check_flag("Helhest, 2 rounds: exactly 0", last_step(HELHEST, 2) == 0.0f, true);
+  check_flag("Taros, 2 rounds: exactly 0", last_step(TAROS, 2) == 0.0f, true);
+
+  // Ground below the start: round 1 moves the body down, and the step is still a positive size
+  const float low_ground = -1.0f;
+  fill([&](float, float) { return low_ground; });
+  check_value("Helhest, 1 round, ground below 0", last_step(HELHEST, 1),
+              -(low_ground + HELHEST.wheel_radius));
+  fill([&](float, float) { return ground; });
+
+  // settle hands the value on with each rest
+  Settle all = settle(map, TAROS, placement, FINE);
+  check_flag("settle, rest 0: exactly 0", all.rest[0].last_step == 0.0f, true);
+  check_flag("settle, rest 1: exactly 0", all.rest[1].last_step == 0.0f, true);
+}
+
+// TEST 24: last_step is what it claims to be, on any ground.
+// Run k - 1 rounds and k rounds as two separate calls; the two poses differ by some amount in
+// height, roll and pitch. last_step of the k-round call must be the largest of the three. The
+// wheels are steered differently and the robot is tilted, so all three numbers are different.
+void test_last_step_is_the_change() {
+  printf("last_step: equals the change between k - 1 and k rounds\n");
+  struct Case {
+    const char* name;
+    float (*terrain)(float, float);
+    Robot robot;
+    Placement placement;
+  };
+  const Case cases[] = {
+      {"plane, Helhest", plane, HELHEST, {3.0f, 5.0f, 0.5f, {0.3f, -0.2f, 0.4f}}},
+      {"bumps, Helhest", bumps, HELHEST, {2.6f, 4.4f, 2.1f, {0.3f, -0.2f, 0.4f}}},
+      {"bumps, Taros", bumps, TAROS, {3.4f, 5.2f, 0.7f, {0.6f, -0.4f, 0.2f, -0.3f}}},
+      {"beside the plateau, Taros", bumps_and_plateau, TAROS, {5.446f, 4.236f, -0.436f, {}}},
+  };
+  for (const Case& c : cases) {
+    fill(c.terrain);
+    for (int k : {2, 3, 4}) {
+      SettleSettings before = {FINE.max_contact_angle, 64, k - 1};
+      SettleSettings after = {FINE.max_contact_angle, 64, k};
+      TripleRest a = settle_on_three_wheels(map, c.robot, c.placement, before, {{0, 1, 2}});
+      TripleRest b = settle_on_three_wheels(map, c.robot, c.placement, after, {{0, 1, 2}});
+      char name[60];
+      snprintf(name, sizeof(name), "%s, k = %d", c.name, k);
+      check_value(name, b.last_step, largest_change(a.rest, b.rest));
+    }
+  }
+}
+
+// TEST 25: last_step separates a settled rest from one that never settles.
+// On the bumps the refinement converges, so after many rounds the last step is tiny. The
+// placement beside the plateau was found by a search, not by hand: one wheel only just reaches
+// the plateau edge when the body is level, and loses it when the body tilts, so the rounds swing
+// between a level and a steep pose forever. It must be flagged after an even and after an odd
+// number of rounds, and with coarse and with fine rim sampling.
+void test_last_step_separates() {
+  printf("last_step: settled against swinging\n");
+  fill(bumps);
+  TripleRest settled =
+      settle_on_three_wheels(map, TAROS, {3.4f, 5.2f, 0.7f, {}}, FINE, {{0, 1, 2}});
+  check_small("bumps, 20 rounds", settled.last_step, 1e-5f);
+
+  fill(bumps_and_plateau);
+  const Placement swinging = {5.446f, 4.236f, -0.436f, {}};
+  for (int n_side : {16, 512}) {
+    for (int n_rounds : {6, 7, 40, 41}) {
+      SettleSettings settings = {FINE.max_contact_angle, n_side, n_rounds};
+      TripleRest rest = settle_on_three_wheels(map, TAROS, swinging, settings, {{0, 1, 2}});
+      char name[60];
+      snprintf(name, sizeof(name), "plateau, %d samples, %d rounds", n_side, n_rounds);
+      check_above(name, rest.last_step, 0.1f);
+      check_flag("  and the rest is marked valid", rest.rest.valid, true);
+    }
+  }
+}
+
+// TEST 26: a rest that is not there has an infinite last_step, so that it can never pass for a
+// settled one. Zero would be the natural mistake: it is what a forgotten field holds.
+void test_last_step_invalid() {
+  printf("last_step: invalid rests and empty slots\n");
+
+  // The cliff of TEST 9: no rigid pose in the very first round
+  fill([](float x, float) { return x >= 3.65f ? 1.5f : -0.5f; });
+  TripleRest cliff =
+      settle_on_three_wheels(map, HELHEST, {4.0f, 5.0f, 0.0f, {}}, FINE, HELHEST_TRIPLE);
+  check_flag("cliff: invalid", cliff.rest.valid, false);
+  check_flag("cliff: infinite", cliff.last_step == INFINITY, true);
+
+  // Taros across the same cliff: no triple has a rest, so both slots stay empty
+  Settle all = settle(map, TAROS, {3.65f, 5.0f, 0.0f, {}}, FINE);
+  check_flag("Taros across: slot 0 invalid", all.rest[0].rest.valid, false);
+  check_flag("Taros across: slot 0 infinite", all.rest[0].last_step == INFINITY, true);
+  check_flag("Taros across: slot 1 invalid", all.rest[1].rest.valid, false);
+  check_flag("Taros across: slot 1 infinite", all.rest[1].last_step == INFINITY, true);
+}
+
 int main() {
   test_rest_by_hand();
   test_rest_round_trip();
@@ -785,6 +894,10 @@ int main() {
   test_all_rests_cliff();
   test_all_rests_one_wheel_over_hole();
   test_all_rests_in_bounds();
+  test_last_step_flat();
+  test_last_step_is_the_change();
+  test_last_step_separates();
+  test_last_step_invalid();
 
   if (failures == 0) {
     printf("test_settle: all checks passed\n");

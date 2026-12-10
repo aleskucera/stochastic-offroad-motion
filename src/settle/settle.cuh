@@ -32,7 +32,8 @@ struct SettleSettings {
 
 struct TripleRest {
   BodyRest rest;
-  bool in_bounds;  // false if a wheel sample fell outside the map
+  bool in_bounds;   // false if a wheel sample fell outside the map
+  float last_step;  // how far the pose moved in the last round [m] and [rad]; small when settled
 };
 
 struct WheelTriple {
@@ -109,6 +110,13 @@ __host__ __device__ inline BodyRest body_rest_from_hub_heights(Wheel w0, float h
 // placeholder pose of such a round is not a real pose, and a further round started from it could
 // land all three wheels on one level and report a valid rest that does not exist.
 //
+// last_step tells whether the refinement settled: it is how far the pose moved in the final
+// round. Beside a wall or a curb edge the rounds can swing between two poses forever, because a
+// tilted body pulls its hubs inward and a wheel then loses, and regains, its hold on the edge.
+// last_step then stays large (centimeters to a meter) and the rest must not be trusted; on
+// ordinary ground it is far below a millimeter. After a single round it compares with the level
+// start at height 0, so it is large as well. It is not meaningful for an invalid rest.
+//
 // settings.n_rounds must be at least 1; with 0 the result is the level starting pose at height 0.
 // The three wheels must not lie on one line.
 __host__ __device__ inline TripleRest settle_on_three_wheels(const HeightMap& map,
@@ -126,6 +134,7 @@ __host__ __device__ inline TripleRest settle_on_three_wheels(const HeightMap& ma
 
   BodyRest rest = {0, 0, 0, true};  // start level
   bool in_bounds = true;
+  float last_step = INFINITY;  // not known to be settled until a round says so
   float hub_height[3];
 
   for (int round = 0; round < settings.n_rounds; ++round) {
@@ -142,14 +151,19 @@ __host__ __device__ inline TripleRest settle_on_three_wheels(const HeightMap& ma
     }
 
     // The body pose that puts the three hubs at those heights
+    BodyRest previous = rest;
     rest = body_rest_from_hub_heights(wheel[0], hub_height[0], wheel[1], hub_height[1], wheel[2],
                                       hub_height[2]);
     if (!rest.valid) {
       break;
     }
+
+    // How far this round moved the pose: the largest change among height, roll and pitch
+    last_step = fmaxf(fabsf(rest.z - previous.z),
+                      fmaxf(fabsf(rest.roll - previous.roll), fabsf(rest.pitch - previous.pitch)));
   }
 
-  return {rest, in_bounds};
+  return {rest, in_bounds, last_step};
 }
 
 // How far a wheel is above the ground when the body is in the given rest [m].
@@ -199,11 +213,11 @@ const float MIN_HUB_TRIANGLE_DET = 1e-6f;
 __host__ __device__ inline Settle settle(const HeightMap& map, const Robot& robot,
                                          const Placement& placement,
                                          const SettleSettings& settings) {
-  // Every slot starts invalid with the worst gap, so any real rest replaces it
+  // Every slot starts invalid, unsettled and with the worst gap, so any real rest replaces it
   Settle result;
   result.n_rests = robot.n_wheels - 2;
   for (int slot = 0; slot < result.n_rests; ++slot) {
-    result.rest[slot] = {{0, 0, 0, false}, false};
+    result.rest[slot] = {{0, 0, 0, false}, false, INFINITY};
     result.gap[slot] = -INFINITY;
   }
 
