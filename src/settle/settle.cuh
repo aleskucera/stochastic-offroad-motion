@@ -100,16 +100,66 @@ __host__ __device__ inline BodyRest body_rest_from_hub_heights(Wheel w0, float h
   return {z, roll, pitch, valid};
 }
 
+// Finds the body height, roll and pitch of the plane through three hubs, given where each hub
+// is on the map: `forward` and `left` are its horizontal distances from the body origin, along
+// the heading and to the left of it, and `height` is its height in the map frame. The three
+// points must not lie on one vertical plane.
+//
+// body_rest_from_hub_heights measures the same plane along the tilted body, where a hub is
+// further from the origin than its horizontal distance. This one measures it over the ground,
+// which is how the terrain under the hubs is laid out: on a plane of any slope the hub heights
+// give the right pose at once, wherever the current pose has put the hubs.
+//
+// The slopes are the tangents of the tilt: slope_forward = -tan(pitch), and slope_left =
+// tan(roll) / cos(pitch). The result is invalid beyond the same tilt as in
+// body_rest_from_hub_heights, about 88 degrees.
+__host__ __device__ inline BodyRest body_rest_from_hub_points(const float forward[3],
+                                                              const float left[3],
+                                                              const float height[3]) {
+  // From hub 0 to the other two hubs, over the ground and in height
+  float df1 = forward[1] - forward[0];
+  float dl1 = left[1] - left[0];
+  float dh1 = height[1] - height[0];
+  float df2 = forward[2] - forward[0];
+  float dl2 = left[2] - left[0];
+  float dh2 = height[2] - height[0];
+
+  // Twice the area of the hub triangle as seen from above
+  float det = df1 * dl2 - df2 * dl1;
+
+  // How much the plane rises per meter forward and per meter to the left, over the ground
+  float slope_forward = (dh1 * dl2 - dh2 * dl1) / det;
+  float slope_left = (df1 * dh2 - df2 * dh1) / det;
+
+  // sin(tilt)^2 = slope^2 / (1 + slope^2), so the limit on the rises is this limit on the slopes
+  float slope_squared = slope_forward * slope_forward + slope_left * slope_left;
+  bool valid = slope_squared <= MAX_RISE_SQUARED / (1.0f - MAX_RISE_SQUARED);
+
+  // Hub 0 is at height[0], so the origin is lower by what the plane rises on the way to hub 0
+  float z = height[0] - forward[0] * slope_forward - left[0] * slope_left;
+
+  float pitch = -atanf(slope_forward);
+  float roll = atanf(slope_left * cosf(pitch));
+
+  return {z, roll, pitch, valid};
+}
+
 // Finds how the body rests when it stands on three chosen wheels at a given placement.
 //
 // Starts from a level body and refines it settings.n_rounds times: place the three hubs on the
 // map using the current roll and pitch, ask wheel_contact how high each hub must be there, and
-// solve for the body pose that puts the hubs at those heights. The in_bounds and valid flags
-// describe the last round that ran.
+// take the pose of the plane through the three hubs at those heights. The in_bounds and valid
+// flags describe the last round that ran.
 //
-// If a round finds no rigid pose, the refinement stops there and the result is invalid. The
-// placeholder pose of such a round is not a real pose, and a further round started from it could
-// land all three wheels on one level and report a valid rest that does not exist.
+// The plane is fitted to where the hubs are on the map, not to their places on the body (see
+// body_rest_from_hub_points). Fitted along the body, the pose would close in on the rest by a
+// factor of only tan(slope)^2 per round: 6 rounds would read a 41 degree plane as 36 degrees.
+//
+// If the hub heights of a round differ by more than a rigid body allows, the refinement stops
+// there and the result is invalid. The placeholder pose of such a round is not a real pose, and
+// a further round started from it could land all three wheels on one level and report a valid
+// rest that does not exist. The first round places the hubs as for a level body, so a plane
+// steeper than 45 degrees is reported as invalid too.
 //
 // last_step tells whether the refinement settled: it is how far the pose moved in the final
 // round. Beside a wall or a curb edge the rounds can swing between two poses forever, because a
@@ -137,6 +187,11 @@ __host__ __device__ inline TripleRest settle_on_three_wheels(const HeightMap& ma
   bool in_bounds = true;
   float last_step = INFINITY;  // not known to be settled until a round says so
   float hub_height[3];
+  float hub_forward[3];  // where each hub is on the map, from the body origin: along the heading
+  float hub_left[3];     // and to the left of it [m]
+
+  float cos_yaw = cosf(placement.yaw);
+  float sin_yaw = sinf(placement.yaw);
 
   for (int round = 0; round < settings.n_rounds; ++round) {
     BodyPose pose = {placement.x, placement.y, rest.z, placement.yaw, rest.pitch, rest.roll};
@@ -149,12 +204,24 @@ __host__ __device__ inline TripleRest settle_on_three_wheels(const HeightMap& ma
                                            settings.max_contact_angle, settings.n_side);
       hub_height[k] = contact.center_height;
       in_bounds = in_bounds && contact.in_bounds;
+
+      // The step from the body origin to the hub, turned from the map axes to the heading
+      float dx = hub.x - placement.x;
+      float dy = hub.y - placement.y;
+      hub_forward[k] = dx * cos_yaw + dy * sin_yaw;
+      hub_left[k] = -dx * sin_yaw + dy * cos_yaw;
     }
 
-    // The body pose that puts the three hubs at those heights
+    // Can a rigid body have its hubs at those heights at all? If not, stop with the placeholder
     BodyRest previous = rest;
     rest = body_rest_from_hub_heights(wheel[0], hub_height[0], wheel[1], hub_height[1], wheel[2],
                                       hub_height[2]);
+    if (!rest.valid) {
+      break;
+    }
+
+    // The pose of the plane through the hubs where they are on the map
+    rest = body_rest_from_hub_points(hub_forward, hub_left, hub_height);
     if (!rest.valid) {
       break;
     }

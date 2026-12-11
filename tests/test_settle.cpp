@@ -1,9 +1,9 @@
-// Tests for body_rest_from_hub_heights, settle_on_three_wheels, wheel_gap, body_clearance and
-// settle, and for last_step, the measure of whether the refinement settled. Every expected value
-// comes from geometry, not from another implementation: level ground, a tilted plane (where the
-// rest pose has a closed form), a step between the axles, one wheel on a bump, and properties
-// that must hold on any ground (every hub ends at the height its wheel asks for; no wheel of a
-// rest is under the ground; moving the world moves the result).
+// Tests for body_rest_from_hub_heights, body_rest_from_hub_points, settle_on_three_wheels,
+// wheel_gap, body_clearance and settle, and for last_step, the measure of whether the refinement
+// settled. Every expected value comes from geometry, not from another implementation: level
+// ground, a tilted plane (where the rest pose has a closed form), a step between the axles, one
+// wheel on a bump, and properties that must hold on any ground (every hub ends at the height its
+// wheel asks for; no wheel of a rest is under the ground; moving the world moves the result).
 //
 // Runs on the CPU: the functions are __host__ __device__, so the same code runs in a kernel.
 
@@ -160,6 +160,41 @@ void test_rest_valid() {
 // settle_on_three_wheels
 // ---------------------------------------------------------------------------------------------
 
+// TEST: body_rest_from_hub_points, the pose of the plane through three hubs given where they are
+// on the map. Round trip: choose a pose, place the Helhest hubs with body_to_map at heading 0
+// (forward is then map x and left is map y), and the function must return the pose. Then the
+// limit of about 88 degrees: a plane of 80 degrees is a pose, one of 89 degrees is not.
+void test_rest_from_points() {
+  printf("rest from hub points\n");
+  const float poses[][3] = {{0.4f, 0.0f, 0.0f},  {1.2f, 0.3f, 0.0f},    {1.2f, 0.0f, -0.25f},
+                            {0.7f, -0.6f, 0.4f}, {-0.3f, 0.75f, -0.5f}, {2.0f, -1.1f, 0.9f}};
+  for (const float* want : poses) {
+    const BodyPose pose = {0.0f, 0.0f, want[0], 0.0f, want[1], want[2]};
+    float forward[3], left[3], height[3];
+    for (int k = 0; k < 3; ++k) {
+      Vec3 hub = body_to_map(pose, {HELHEST.wheels[k].x, HELHEST.wheels[k].y, 0});
+      forward[k] = hub.x;
+      left[k] = hub.y;
+      height[k] = hub.z;
+    }
+    char name[64];
+    snprintf(name, sizeof name, "pitch %5.2f roll %5.2f", want[1], want[2]);
+    check_rest(name, body_rest_from_hub_points(forward, left, height), want[0], want[1], want[2],
+               true);
+  }
+
+  // Hubs spread level on the map, at heights of a plane rising forward
+  const float forward[3] = {0.0f, 0.0f, -0.75f};
+  const float left[3] = {0.365f, -0.365f, 0.0f};
+  for (float deg : {80.0f, 89.0f}) {
+    const float slope = tanf(deg * PI / 180.0f);
+    const float height[3] = {0.0f, 0.0f, -0.75f * slope};
+    char name[64];
+    snprintf(name, sizeof name, "plane of %.0f degrees: valid", deg);
+    check_flag(name, body_rest_from_hub_points(forward, left, height).valid, deg < 88.0f);
+  }
+}
+
 // TEST 4: flat ground at height c.
 // The body is level and its origin is one wheel radius above the ground, whatever the heading
 // and whatever the steering. One map is below zero.
@@ -258,24 +293,48 @@ void test_settle_plane_steered() {
   check_at("Taros 1 2 3, wheel 0 idle", {{1, 2, 3}}, 0);
 }
 
-// TEST 7: a tilted plane, one round only.
-// The first round places the hubs as if the body were level, so the hub plane rises by exactly
-// g_f per HORIZONTAL meter forward and g_l per horizontal meter to the left. Read as a rigid
-// pose, that is pitch = -asin(g_f) and roll = asin(g_l / cos(pitch)): close to the true rest of
-// test 5, but not equal. This checks that the start is level and that n_rounds is obeyed.
+// TEST 7: one round is enough on a plane, however steep.
+// The first round places the hubs as if the body were level. On a plane the hub heights then
+// rise by exactly g_f per HORIZONTAL meter forward and g_l per horizontal meter to the left, and
+// the settle fits the pose to the hubs where they are on the map, so one round gives the rest of
+// test 5: pitch = -atan(g_f), roll = atan(g_l * cos(pitch)). Fitted along the body instead, one
+// round would give pitch = -asin(g_f), and a plane of 40 degrees would need dozens of rounds.
+// The planes go up to a slope of 44 degrees; from 45 on the level start finds no rigid pose.
 void test_settle_one_round() {
-  printf("settle: tilted plane, one round\n");
-  fill(plane);
+  printf("settle: plane, one round\n");
   const SettleSettings one_round = {FINE.max_contact_angle, FINE.n_side, 1};
-  const Placement placement = {3.1f, 4.8f, 0.6f, {0.0f, 0.0f, 0.0f, 0.0f}};
-  const float g_f = PLANE_A * cosf(placement.yaw) + PLANE_B * sinf(placement.yaw);
-  const float g_l = -PLANE_A * sinf(placement.yaw) + PLANE_B * cosf(placement.yaw);
-  const float pitch = -asinf(g_f);
+  const SettleSettings two_rounds = {FINE.max_contact_angle, FINE.n_side, 2};
+  const float slopes_deg[] = {12.0f, 30.0f, 40.0f, 44.0f};
+  const float directions[] = {0.0f, 0.9f, 2.4f};  // where the plane rises to [rad]
+  const float yaws[] = {0.6f, -1.3f, 3.0f};
+  for (float slope_deg : slopes_deg) {
+    for (float direction : directions) {
+      const float slope = tanf(slope_deg * PI / 180.0f);
+      const float a = slope * cosf(direction);
+      const float b = slope * sinf(direction);
+      // Zero at the middle of the map, so that large heights do not cost digits
+      fill([a, b](float x, float y) { return a * (x - 3.0f) + b * (y - 5.0f); });
+      for (float yaw : yaws) {
+        const Placement placement = {3.1f, 4.8f, yaw, {0.0f, 0.0f, 0.0f, 0.0f}};
+        const float g_f = a * cosf(yaw) + b * sinf(yaw);
+        const float g_l = -a * sinf(yaw) + b * cosf(yaw);
+        const float pitch = -atanf(g_f);
+        const float roll = atanf(g_l * cosf(pitch));
+        const float z = a * (placement.x - 3.0f) + b * (placement.y - 5.0f) +
+                        HELHEST.wheel_radius * sqrtf(1.0f + g_f * g_f);
 
-  TripleRest got = settle_on_three_wheels(map, HELHEST, placement, one_round, HELHEST_TRIPLE);
-  check_rest("Helhest", got.rest,
-             plane(placement.x, placement.y) + HELHEST.wheel_radius * sqrtf(1.0f + g_f * g_f),
-             pitch, asinf(g_l / cosf(pitch)), true);
+        char name[64];
+        snprintf(name, sizeof name, "%2.0f deg to %.1f, yaw %4.1f", slope_deg, direction, yaw);
+        TripleRest got = settle_on_three_wheels(map, HELHEST, placement, one_round, HELHEST_TRIPLE);
+        check_rest(name, got.rest, z, pitch, roll, true);
+
+        // A second round must not move it
+        TripleRest again =
+            settle_on_three_wheels(map, HELHEST, placement, two_rounds, HELHEST_TRIPLE);
+        check_small("  second round moves it by", again.last_step, 1e-5f);
+      }
+    }
+  }
 }
 
 // TEST 8: a step between the front axle and the rear wheel.
@@ -1108,6 +1167,7 @@ int main() {
   test_rest_by_hand();
   test_rest_round_trip();
   test_rest_valid();
+  test_rest_from_points();
   test_settle_flat();
   test_settle_plane();
   test_settle_plane_steered();

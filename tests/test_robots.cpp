@@ -39,7 +39,7 @@ void check_close(const char* name, float got, float want, float tolerance) {
 
 const float PI = 3.14159265358979f;
 const float DEG = PI / 180.0f;
-const SettleSettings SETTINGS = {70.0f * DEG, 64, 8};
+const SettleSettings SETTINGS = {70.0f * DEG, 64, 6};
 
 // A map over x and y from -3 to 3 with cells of 0.05 m, filled from a function of the cell center.
 const int N = 120;
@@ -57,13 +57,12 @@ std::vector<float> fill(F height) {
   return h;
 }
 
-SettleSummary settle_at(const std::vector<float>& h, const Robot& robot, float yaw,
-                        const SettleSettings& settings = SETTINGS) {
+SettleSummary settle_at(const std::vector<float>& h, const Robot& robot, float yaw) {
   HeightMap map = {h.data(), N, N, CORNER, CORNER, CELL};
   Placement placement = {};
   placement.yaw = yaw;
   SettleSummary summary;
-  settle_batch_cpu(map, robot, settings, &placement, &summary, 1);
+  settle_batch_cpu(map, robot, SETTINGS, &placement, &summary, 1);
   return summary;
 }
 
@@ -115,13 +114,7 @@ void test_level_ground() {
 // TEST 3: the tilt limits, on planes one degree inside and one degree outside each limit.
 // The plane rises along x. Heading +x climbs it (nose up, negative pitch), heading -x descends.
 // Heading +y puts the left side on the low side (negative roll), heading -y on the high side.
-//
-// This test runs 200 rounds. On a plane of slope angle s the pitch of a climbing robot closes in
-// on its rest by a factor of only tan(s)^2 per round, from alternating sides: 0.66 at 39 degrees
-// and 0.76 at 41. After 8 rounds a 41 degree plane still reads as 38.3 degrees. See "Known
-// limits" in ROADMAP.md.
 void test_tilt_limits() {
-  const SettleSettings many_rounds = {SETTINGS.max_contact_angle, SETTINGS.n_side, 200};
   printf("helhest: tilt limits on planes\n");
   Robot robot = helhest();
   struct Case {
@@ -142,7 +135,7 @@ void test_tilt_limits() {
   for (const Case& c : cases) {
     float slope = tanf(c.slope_deg * DEG);
     std::vector<float> h = fill([slope](float x, float) { return slope * x; });
-    SettleSummary s = settle_at(h, robot, c.yaw, many_rounds);
+    SettleSummary s = settle_at(h, robot, c.yaw);
     printf(" %s\n", c.name);
     check("valid", s.valid == 1);
     check("settled", s.last_step < 1e-4f);

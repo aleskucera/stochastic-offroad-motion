@@ -96,7 +96,8 @@ The deterministic settle, on the CPU and on the GPU:
 - `robot/wheel.cuh`: `wheel_contact`, the hub height of a wheel resting on the terrain.
 - `common/pose.cuh`: `body_to_map`.
 - `settle/settle.cuh`: `body_rest_from_hub_heights`, `settle_on_three_wheels`, `wheel_gap`, and
-  `settle`, which returns every rest of the robot. Each rest carries `last_step`, how far the
+  `settle`, which returns every rest of the robot. Each round fits the pose to the hubs where
+  they are on the map, so a plane of any slope up to 45 degrees is settled after one round. Each rest carries `last_step`, how far the
   pose moved in the final round, so that a rest that did not settle can be rejected.
 - `robot/robot.cuh`: the robot carries its underside (`Belly`, a rectangle sampled on a grid) and
   its `Limits` on roll, pitch and clearance.
@@ -197,7 +198,7 @@ interface has settled.
   `r * (1 - cos(roll))`, about 2 cm at 20 degrees for a 0.35 m wheel.
 - `settle_on_three_wheels` stops as invalid when a round finds no pose. The first round places
   the hubs as if the body were level, so a rest that exists only for the tilted body can be
-  reported as invalid. The error is on the safe side.
+  reported as invalid: every plane steeper than 45 degrees is. The error is on the safe side.
 - **The refinement does not always settle.** A tilted body pulls its hubs inward. Beside a wall
   or a curb edge a wheel can then lose, and regain, its hold on the edge from one round to the
   next, and the pose swings between two values forever; the true rest lies between them. With
@@ -206,15 +207,6 @@ interface has settled.
   moving by more than 1 mm. On smooth and on rough ground without edges it always settles.
   `last_step` reports it; a threshold of 0.001 separates the cases. Damping the rounds does not
   cure the swinging and slows ordinary convergence. A proper solve for these cases is open.
-- **The refinement is slow on steep ground, and wrong before it has settled.** On a plane of
-  slope angle `s`, the pitch of a robot heading up or down it closes in on the rest by a factor
-  of only `tan(s)^2` per round, from alternating sides. Up to 30 degrees 6 rounds are enough
-  (0.02 degrees off). On a 41 degree plane the Helhest reads 36.3 degrees after 6 rounds, 38.3
-  after 8, and needs about 60; on 44 degrees it reads 24.0 after 6. From 45 degrees on the
-  rounds diverge and the placement comes back invalid. So a pitch limit near 40 degrees cannot
-  be judged with 6 rounds: a plane beyond the limit is reported as feasible. `last_step` shows
-  it (0.2 at 41 degrees), but `feasible` does not look at `last_step`. Open: a solve that does
-  not alternate (the mean of two consecutive rounds, or a secant step).
 - **Rim sampling limits the accuracy** more than the number of rounds does. Against 512 samples
   per side, 16 samples are off by about 0.2 mm on smooth ground and by 2 to 3 mm (up to 18 mm)
   on ground with 3 cm of noise per cell; 64 samples are about five times closer.
