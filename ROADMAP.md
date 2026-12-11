@@ -76,8 +76,9 @@ Everything is in `namespace som`.
 src/
   common/    platform.cuh, pose.cuh              used by every part; no robot, no terrain
   terrain/   heightmap.cuh
-  robot/     robot.cuh, wheel.cuh
-  settle/    settle.cuh, settle_cpu.hpp, settle_kernel.cuh, settle_kernel.cu
+  robot/     robot.cuh, wheel.cuh, robots.hpp
+  settle/    settle.cuh, settle_summary.cuh, settle_check.hpp, settle_cpu.hpp,
+             settle_kernel.cuh, settle_kernel.cu
 tests/       one test program per part, and test_helpers.hpp with the shared robots and terrains
 bench/       timing programs, run by hand
 ```
@@ -97,13 +98,28 @@ The deterministic settle, on the CPU and on the GPU:
 - `settle/settle.cuh`: `body_rest_from_hub_heights`, `settle_on_three_wheels`, `wheel_gap`, and
   `settle`, which returns every rest of the robot. Each rest carries `last_step`, how far the
   pose moved in the final round, so that a rest that did not settle can be rejected.
+- `robot/robot.cuh`: the robot carries its underside (`Belly`, a rectangle sampled on a grid) and
+  its `Limits` on roll, pitch and clearance.
+- `settle/settle.cuh`: the clearance of each rest, the smallest height of the belly's sample
+  points above the terrain.
+- `settle/settle_summary.cuh`: `summarize_settle` reduces the rests of a placement to one
+  `SettleSummary`: the signed ranges of roll and pitch, the height, the smallest clearance, the
+  rocking gap, the largest `last_step`, and the flags `valid`, `in_bounds` and `feasible`. A
+  rest whose left-out wheel would be under the ground is skipped; a wheel triple with no pose
+  at all makes the placement invalid. The batch functions return only the summary.
+- `settle/settle_check.hpp`: `robot_problem` and `settings_problem`, host-side checks that
+  return `nullptr` or one sentence saying what is wrong.
+- `robot/robots.hpp`: `helhest()`, the measured Helhest Junior with a belly taken from its 3D
+  model.
 - `settle/settle_cpu.hpp`: `settle_batch_cpu`, a loop over placements, on all cores with OpenMP.
 - `settle/settle_kernel.cuh`: the GPU side in layers, so that a caller who settles repeatedly
   allocates once: buffers, transfers, and `settle_launch`, which only starts the kernel on a
   stream and can go into a CUDA graph. `settle_batch_cuda` does everything in one call.
 
-Tests: closed forms and properties for the math (`test_heightmap`, `test_wheel`, `test_settle`),
-and `test_settle_cuda`, which compares the GPU with the CPU for three robots on two terrains.
+Tests: closed forms and properties for the math (`test_pose`, `test_heightmap`, `test_wheel`,
+`test_settle`, `test_settle_summary`), the host-side checks (`test_settle_check`), the Helhest
+description on planes at its limits and over blocks (`test_robots`), and `test_settle_cuda`,
+which compares the GPU with the CPU for three robots on two terrains.
 
 ### Measured
 
@@ -124,18 +140,11 @@ the temperature of the machine.
 
 ### 1. The planner's output of the deterministic settle
 
-- **The summary.** A function that reduces `Settle` to what a planner wants (see "How it will be
-  used"): signed ranges of roll and pitch over the rests, the rocking gap, the largest
-  `last_step`, the flags. One invalid rest makes the placement invalid. The kernel writes the
-  summary directly.
-- **Clearance.** Points on the underside of the body, added to `Robot`. For each rest, place them
-  with `body_to_map`, subtract the terrain height under each, keep the smallest. A negative
-  clearance means the body rests on the ground and the wheel-based pose is wrong: the placement
-  is reported as failed, not as a pose.
-- One host-side check that rejects a bad robot or bad settings before anything reaches a
-  kernel: wheel count, radius, `n_rounds >= 1`, at least one usable wheel triple.
-- Functions that build the Helhest and Taros robot descriptions (today they live in the tests).
-- A test file for `body_to_map` alone.
+Done, except:
+
+- `taros()` in `robot/robots.hpp`, which waits for the measured numbers of the robot.
+- The belly of `helhest()` ends 0.20 m ahead of the front axle, as on the 3D model; a ruler
+  measurement of the chassis says 0.11 m. To be checked on the robot.
 
 ### 2. The `Settler` object
 
@@ -197,6 +206,15 @@ interface has settled.
   moving by more than 1 mm. On smooth and on rough ground without edges it always settles.
   `last_step` reports it; a threshold of 0.001 separates the cases. Damping the rounds does not
   cure the swinging and slows ordinary convergence. A proper solve for these cases is open.
+- **The refinement is slow on steep ground, and wrong before it has settled.** On a plane of
+  slope angle `s`, the pitch of a robot heading up or down it closes in on the rest by a factor
+  of only `tan(s)^2` per round, from alternating sides. Up to 30 degrees 6 rounds are enough
+  (0.02 degrees off). On a 41 degree plane the Helhest reads 36.3 degrees after 6 rounds, 38.3
+  after 8, and needs about 60; on 44 degrees it reads 24.0 after 6. From 45 degrees on the
+  rounds diverge and the placement comes back invalid. So a pitch limit near 40 degrees cannot
+  be judged with 6 rounds: a plane beyond the limit is reported as feasible. `last_step` shows
+  it (0.2 at 41 degrees), but `feasible` does not look at `last_step`. Open: a solve that does
+  not alternate (the mean of two consecutive rounds, or a secant step).
 - **Rim sampling limits the accuracy** more than the number of rounds does. Against 512 samples
   per side, 16 samples are off by about 0.2 mm on smooth ground and by 2 to 3 mm (up to 18 mm)
   on ground with 3 cm of noise per cell; 64 samples are about five times closer.

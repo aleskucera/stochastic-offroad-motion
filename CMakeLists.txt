@@ -37,10 +37,13 @@ function(som_add_test name)
   add_test(NAME ${name} COMMAND test_${name})
 endfunction()
 
+som_add_test(pose)
 som_add_test(heightmap)
 som_add_test(wheel)
 som_add_test(settle)
 som_add_test(settle_summary)
+som_add_test(settle_check)
+som_add_test(robots)
 
 # CUDA is optional: the shared math and the tests above build with a C++ compiler alone.
 include(CheckLanguage)
