@@ -45,6 +45,14 @@ som_add_test(settle_summary)
 som_add_test(settle_check)
 som_add_test(robots)
 
+# The Settler: the object a caller uses. One source for both builds; see below.
+add_library(som_settler src/settle/settler.cpp)
+target_link_libraries(som_settler PUBLIC som)
+
+add_executable(test_settler tests/test_settler.cpp)
+target_link_libraries(test_settler PRIVATE som_settler)
+add_test(NAME settler COMMAND test_settler)
+
 # CUDA is optional: the shared math and the tests above build with a C++ compiler alone.
 include(CheckLanguage)
 check_language(CUDA)
@@ -55,6 +63,11 @@ if(CMAKE_CUDA_COMPILER)
   add_library(som_cuda src/settle/settle_kernel.cu)
   target_link_libraries(som_cuda PUBLIC som)
 
+  # nvcc compiles the settler and its test here, so that they can use the GPU interface
+  set_source_files_properties(src/settle/settler.cpp tests/test_settler.cpp
+                              PROPERTIES LANGUAGE CUDA)
+  target_link_libraries(som_settler PUBLIC som_cuda)
+
   # The .cu files are compiled by nvcc, which needs the OpenMP flag separately: the tests and
   # the benchmark run settle_batch_cpu too.
   find_package(OpenMP COMPONENTS CUDA)
@@ -62,16 +75,11 @@ if(CMAKE_CUDA_COMPILER)
     target_link_libraries(som_cuda PUBLIC OpenMP::OpenMP_CUDA)
   endif()
 
-  # The file ends in .cu so that nvcc compiles it: it uses the GPU interface.
-  add_executable(test_settle_cuda tests/test_settle_cuda.cu)
-  target_link_libraries(test_settle_cuda PRIVATE som_cuda)
-  add_test(NAME settle_cuda COMMAND test_settle_cuda)
-
   # A timing program, run by hand: ./build/bench_settle. It is built with full optimization
   # whatever the build type, because a timing of unoptimized code says nothing. It borrows the
   # robots and the terrain from the tests.
   add_executable(bench_settle bench/bench_settle.cu)
-  target_link_libraries(bench_settle PRIVATE som_cuda)
+  target_link_libraries(bench_settle PRIVATE som_settler)
   target_include_directories(bench_settle PRIVATE tests)
   target_compile_options(bench_settle PRIVATE -O3)
 endif()

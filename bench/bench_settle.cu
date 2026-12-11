@@ -6,10 +6,10 @@
 //
 // The GPU is timed three ways, because they answer different questions:
 //
-//   one shot   settle_batch_cuda: allocates, uploads the map, settles, downloads, frees
-//   cycle      what a planner pays each cycle once the buffers exist and the map is uploaded:
-//              upload the placements, launch, wait, download the results
-//   kernel     the launch and the wait alone
+//   one shot   everything: make a Settler (which allocates), set the map, settle, free
+//   cycle      what a planner pays each cycle once the Settler exists and has its map:
+//              settle, which uploads the placements, runs, and downloads the results
+//   kernel     settle_in_place: the run alone, on placements already on the device
 //
 // The CPU is timed on one thread and on every thread OpenMP gives it, built with -O3. In a build
 // without OpenMP there is only the one-thread row.
@@ -24,7 +24,7 @@
 #endif
 
 #include "settle/settle_cpu.hpp"
-#include "settle/settle_kernel.cuh"
+#include "settle/settler.hpp"
 #include "test_helpers.hpp"
 
 using namespace som;
@@ -36,7 +36,7 @@ const float CELL = 0.05f;  // [m]
 const float X_MIN = 0.0f;  // [m]
 const float Y_MIN = 0.0f;  // [m]
 
-// The same settings as test_settle_cuda.cu
+// The same settings as test_settler.cpp
 const SettleSettings SETTINGS = {70.0f * PI / 180.0f, 16, 6};
 
 const int REPEATS = 7;
@@ -98,31 +98,32 @@ void bench(const char* robot_name, const Robot& robot, const HeightMap& map, int
   print_row("CPU, 1 thread", n, median_seconds(settle_on_cpu));
 #endif
 
-  print_row("GPU, one shot", n, median_seconds([&] {
-              settle_batch_cuda(map, robot, SETTINGS, placements.data(), results.data(), n);
-            }));
+  print_row(
+      "GPU, one shot", n, median_seconds([&] {
+        Settler one_shot(robot, SETTINGS, NX * NY, n, Backend::Gpu);
+        if (!one_shot.set_map(map) || !one_shot.settle(placements.data(), n, results.data())) {
+          printf("    the one shot failed\n");
+        }
+      }));
 
-  SettleBuffers buffers;
-  HeightMap device_map;
-  if (!settle_buffers_allocate(buffers, NX * NY, n) ||
-      !settle_upload_map(buffers, map, device_map)) {
-    printf("    could not allocate the buffers\n");
+  Settler settler(robot, SETTINGS, NX * NY, n, Backend::Gpu);
+  if (settler.problem() != nullptr || !settler.set_map(map)) {
+    printf("    could not make the settler\n");
     return;
   }
 
   print_row("GPU, cycle", n, median_seconds([&] {
-              settle_upload_placements(buffers, placements.data(), n);
-              settle_launch(device_map, robot, SETTINGS, buffers.placements, buffers.results, n, 0);
-              cudaDeviceSynchronize();
-              settle_download_results(buffers, results.data(), n);
+              if (!settler.settle(placements.data(), n, results.data())) {
+                printf("    the cycle failed\n");
+              }
             }));
 
+  // The cycle above left the placements in the settler's buffer
   print_row("GPU, kernel", n, median_seconds([&] {
-              settle_launch(device_map, robot, SETTINGS, buffers.placements, buffers.results, n, 0);
-              cudaDeviceSynchronize();
+              if (!settler.settle_in_place(n)) {
+                printf("    the kernel failed\n");
+              }
             }));
-
-  settle_buffers_free(buffers);
 }
 
 int main() {
@@ -137,14 +138,26 @@ int main() {
   // The first GPU call of a program sets up the device and is far slower than the rest
   Placement warm_up = {10.0f, 10.0f, 0.0f, {}};
   SettleSummary unused;
-  settle_batch_cuda(map, TAROS, SETTINGS, &warm_up, &unused, 1);
+  Settler warm_up_settler(with_limits(TAROS, {-1.0f, 1.0f, -1.0f, 1.0f, 0.0f}), SETTINGS, NX * NY,
+                          1, Backend::Gpu);
+  if (!warm_up_settler.set_map(map) || !warm_up_settler.settle(&warm_up, 1, &unused)) {
+    printf("the GPU is not usable: %s\n",
+           warm_up_settler.problem() ? warm_up_settler.problem() : "the settle failed");
+    return 1;
+  }
 
   printf("settle: %d x %d map, %d rim samples per side, %d rounds, median of %d runs\n", NX, NY,
          SETTINGS.n_side, SETTINGS.n_rounds, REPEATS);
+  // The Settler refuses a robot without limits. These are wide: nothing on this map breaks them.
+  const Limits limits = {-1.0f, 1.0f, -1.0f, 1.0f, 0.0f};
+  const Robot helhest = with_limits(HELHEST, limits);
+  const Robot taros = with_limits(TAROS, limits);
+  const Robot six = with_limits(SIX, limits);
+
   for (int n : {1000, 10000, 100000}) {
-    bench("Helhest", HELHEST, map, n);
-    bench("Taros", TAROS, map, n);
-    bench("six wheels", SIX, map, n);
+    bench("Helhest", helhest, map, n);
+    bench("Taros", taros, map, n);
+    bench("six wheels", six, map, n);
   }
   return 0;
 }

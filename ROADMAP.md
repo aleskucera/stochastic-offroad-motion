@@ -113,19 +113,25 @@ The deterministic settle, on the CPU and on the GPU:
 - `robot/robots.hpp`: `helhest()`, the measured Helhest Junior with a belly taken from its 3D
   model.
 - `settle/settle_cpu.hpp`: `settle_batch_cpu`, a loop over placements, on all cores with OpenMP.
-- `settle/settle_kernel.cuh`: the GPU side in layers, so that a caller who settles repeatedly
-  allocates once: buffers, transfers, and `settle_launch`, which only starts the kernel on a
-  stream and can go into a CUDA graph. `settle_batch_cuda` does everything in one call.
+- `settle/settle_kernel.cuh`: the kernel and `settle_launch`, which only starts it on a stream
+  and can go into a CUDA graph.
+- `settle/settler.hpp`: the `Settler`, the object a caller uses. It takes the robot, the
+  settings, the largest map and batch, and the backend (CPU or GPU) once; it allocates once,
+  keeps its own copy of the map, and settles batches from host memory (`settle`) or in its own
+  buffers, which are device memory on the GPU (`settle_in_place`). Failures are reported by
+  `problem()` and by `false`, not by exceptions. One source file serves a build with CUDA and
+  one without.
 
 Tests: closed forms and properties for the math (`test_pose`, `test_heightmap`, `test_wheel`,
 `test_settle`, `test_settle_summary`), the host-side checks (`test_settle_check`), the Helhest
-description on planes at its limits and over blocks (`test_robots`), and `test_settle_cuda`,
-which compares the GPU with the CPU for three robots on two terrains.
+description on planes at its limits and over blocks (`test_robots`), and `test_settler`, which
+compares both backends of the `Settler` with `settle_batch_cpu` for three robots on two
+terrains and checks the reuse, the copies, the size checks and the refusals.
 
 ### Measured
 
 `bench/bench_settle.cu`, 10,000 placements, 16 rim samples per side, 6 rounds, on a laptop
-(Core Ultra 7 155H, RTX A500). "GPU" is a planner cycle on existing buffers: upload the
+(Core Ultra 7 155H, RTX A500). "GPU" is a planner cycle on an existing `Settler`: upload the
 placements, launch, wait, download.
 
 | Robot      | CPU, 1 thread | CPU, 22 threads | GPU    |
@@ -134,8 +140,8 @@ placements, launch, wait, download.
 | Taros      | 533 ms        | 77 ms           | 5.1 ms |
 | Six wheels | 2730 ms       | 385 ms          | 23 ms  |
 
-Allocating the buffers once saves 0.3 to 0.9 ms per call. The numbers move by 20% and more with
-the temperature of the machine.
+Allocating the buffers once saves 0.3 to 0.9 ms per call. The numbers depend on the state of
+the machine: the same program has measured 2.4 times slower on the same laptop.
 
 ## Next
 
@@ -149,10 +155,8 @@ Done, except:
 
 ### 2. The `Settler` object
 
-The interface sketched above, on top of the existing layers: it owns the buffers, takes the
-backend (CPU or GPU) at construction, and offers results on the host or on the device. This is
-what goes into `include/som/`. With it: a CUDA graph around `settle_launch`, and pinned host
-memory for the transfers, if the timing asks for them.
+Done, except what the timing has not asked for yet: a CUDA graph around `settle_launch`, pinned
+host memory for the transfers, and a public `include/som/`.
 
 ### 3. Decisions before the probabilistic settle
 
