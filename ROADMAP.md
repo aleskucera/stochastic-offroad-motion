@@ -145,16 +145,31 @@ terrains and checks the reuse, the copies, the size checks and the refusals.
 (Core Ultra 7 155H, RTX A500). "GPU" is a planner cycle on an existing `Settler`: upload the
 placements, launch, wait, download.
 
+The benchmark's own robots are the test robots: thin-disc wheels and no belly.
+
 | Robot      | CPU, 1 thread | CPU, 22 threads | GPU    |
 |------------|---------------|-----------------|--------|
-| Helhest    | 126 ms        | 19 ms           | 1.6 ms |
-| Taros      | 533 ms        | 77 ms           | 5.1 ms |
-| Six wheels | 2730 ms       | 385 ms          | 23 ms  |
+| Helhest    | 118 ms        | 19 ms           | 1.4 ms |
+| Taros      | 504 ms        | 77 ms           | 5.4 ms |
+| Six wheels | 2549 ms       | 352 ms          | 26 ms  |
+
+The robots of `robot/robots.hpp`, with their wheel width and their belly. `n_across` is the
+number of lines of rim samples across the tread.
+
+| Robot       | `n_across` | CPU, 1 thread | CPU, 22 threads | GPU     |
+|-------------|------------|---------------|-----------------|---------|
+| `helhest()` | 1          | 171 ms        | 25 ms           | 2.0 ms  |
+| `helhest()` | 3          | 421 ms        | 62 ms           | 4.5 ms  |
+| `helhest()` | 5          | 679 ms        | 96 ms           | 7.0 ms  |
+| `pyros()`   | 1          | 935 ms        | 129 ms          | 11.5 ms |
+| `pyros()`   | 3          | 2168 ms       | 269 ms          | 21.9 ms |
+| `pyros()`   | 5          | 3114 ms       | 409 ms          | 32.9 ms |
+
+The belly costs about as much as the wheels did before: for `pyros()`, 1246 sample points for
+each of its rests. Every further line across the tread adds the cost of the wheels once more.
 
 Allocating the buffers once saves 0.3 to 0.9 ms per call. The numbers depend on the state of
-the machine: the same program has measured 2.4 times slower on the same laptop. They were
-measured before the wheels had a width and the underside several rectangles, and have not been
-measured again.
+the machine: the same program has measured 2.4 times slower on the same laptop.
 
 ## Next
 
