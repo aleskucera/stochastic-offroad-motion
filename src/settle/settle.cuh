@@ -28,6 +28,7 @@ struct SettleSettings {
   float max_contact_angle;  // [rad]
   int n_side;               // rim samples on each side of the wheel bottom
   int n_rounds;             // how many times the pose is refined
+  int n_across;             // lines of rim samples across the tread; 1 is the centerline only
 };
 
 struct TripleRest {
@@ -200,8 +201,9 @@ __host__ __device__ inline TripleRest settle_on_three_wheels(const HeightMap& ma
     in_bounds = true;
     for (int k = 0; k < 3; ++k) {
       Vec3 hub = body_to_map(pose, {wheel[k].x, wheel[k].y, 0});
-      WheelContact contact = wheel_contact(map, hub.x, hub.y, heading[k], robot.wheel_radius,
-                                           settings.max_contact_angle, settings.n_side);
+      WheelContact contact =
+          wheel_contact(map, hub.x, hub.y, heading[k], robot.wheel_radius, robot.wheel_width,
+                        settings.max_contact_angle, settings.n_side, settings.n_across);
       hub_height[k] = contact.center_height;
       in_bounds = in_bounds && contact.in_bounds;
 
@@ -254,15 +256,17 @@ __host__ __device__ inline float wheel_gap(const HeightMap& map, const Robot& ro
 
   // How high the hub would have to be there for the wheel to rest on the ground
   float heading = placement.yaw + placement.steer[wheel_number];
-  WheelContact contact = wheel_contact(map, hub.x, hub.y, heading, robot.wheel_radius,
-                                       settings.max_contact_angle, settings.n_side);
+  WheelContact contact =
+      wheel_contact(map, hub.x, hub.y, heading, robot.wheel_radius, robot.wheel_width,
+                    settings.max_contact_angle, settings.n_side, settings.n_across);
   triple_rest.in_bounds = triple_rest.in_bounds && contact.in_bounds;
 
   return hub.z - contact.center_height;
 }
 
 // How far the underside of the body is above the ground when the body is in the given rest [m]:
-// the smallest height above the terrain among the belly's sample points, measured straight up.
+// the smallest height above the terrain among the sample points of all belly rectangles,
+// measured straight up.
 // Negative: the body would be in the ground, so the robot cannot stand on its wheels like this.
 // INFINITY if the robot has no belly.
 //
@@ -272,20 +276,22 @@ __host__ __device__ inline float body_clearance(const HeightMap& map, const Robo
                                                 TripleRest& triple_rest) {
   BodyRest rest = triple_rest.rest;
   BodyPose pose = {placement.x, placement.y, rest.z, placement.yaw, rest.pitch, rest.roll};
-  Belly belly = robot.belly;
 
   float clearance = INFINITY;
-  for (int iy = 0; iy < belly.ny; ++iy) {
-    for (int ix = 0; ix < belly.nx; ++ix) {
-      // Evenly spread, with the first and the last point on the edges of the rectangle
-      float x = belly.x_min + (belly.x_max - belly.x_min) * ix / (belly.nx - 1);
-      float y = belly.y_min + (belly.y_max - belly.y_min) * iy / (belly.ny - 1);
+  for (int i = 0; i < MAX_BELLIES; ++i) {
+    Belly belly = robot.bellies[i];  // a rectangle that is not used has no sample points
+    for (int iy = 0; iy < belly.ny; ++iy) {
+      for (int ix = 0; ix < belly.nx; ++ix) {
+        // Evenly spread, with the first and the last point on the edges of the rectangle
+        float x = belly.x_min + (belly.x_max - belly.x_min) * ix / (belly.nx - 1);
+        float y = belly.y_min + (belly.y_max - belly.y_min) * iy / (belly.ny - 1);
 
-      Vec3 point = body_to_map(pose, {x, y, belly.z});
-      HeightSample ground = sample_height(map, point.x, point.y);
-      triple_rest.in_bounds = triple_rest.in_bounds && ground.in_bounds;
+        Vec3 point = body_to_map(pose, {x, y, belly.z});
+        HeightSample ground = sample_height(map, point.x, point.y);
+        triple_rest.in_bounds = triple_rest.in_bounds && ground.in_bounds;
 
-      clearance = fminf(clearance, point.z - ground.height);
+        clearance = fminf(clearance, point.z - ground.height);
+      }
     }
   }
   return clearance;

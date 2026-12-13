@@ -29,7 +29,7 @@ const float TOLERANCE = 2e-5f;  // [m] and [rad]
 const WheelTriple HELHEST_TRIPLE = {{0, 1, 2}};
 
 // Many rim samples and many rounds, so that neither limits the accuracy of a closed form.
-const SettleSettings FINE = {70.0f * PI / 180.0f, 512, 20};
+const SettleSettings FINE = {70.0f * PI / 180.0f, 512, 20, 1};
 
 int failures = 0;
 float heights[NX * NY];
@@ -302,8 +302,8 @@ void test_settle_plane_steered() {
 // The planes go up to a slope of 44 degrees; from 45 on the level start finds no rigid pose.
 void test_settle_one_round() {
   printf("settle: plane, one round\n");
-  const SettleSettings one_round = {FINE.max_contact_angle, FINE.n_side, 1};
-  const SettleSettings two_rounds = {FINE.max_contact_angle, FINE.n_side, 2};
+  const SettleSettings one_round = {FINE.max_contact_angle, FINE.n_side, 1, 1};
+  const SettleSettings two_rounds = {FINE.max_contact_angle, FINE.n_side, 2, 1};
   const float slopes_deg[] = {12.0f, 30.0f, 40.0f, 44.0f};
   const float directions[] = {0.0f, 0.9f, 2.4f};  // where the plane rises to [rad]
   const float yaws[] = {0.6f, -1.3f, 3.0f};
@@ -337,6 +337,40 @@ void test_settle_one_round() {
   }
 }
 
+// TEST 7b: wide wheels on a plane.
+// Every wheel of an unsteered robot has the same heading, so on a plane every wheel is lifted by
+// the same amount: half its width times the slope across it, measured over the ground. The body
+// rises by that and keeps its roll and pitch.
+void test_settle_plane_wide_wheels() {
+  printf("settle: plane, wide wheels\n");
+  Robot wide = HELHEST;
+  wide.wheel_width = 0.10f;
+  const SettleSettings settings = {FINE.max_contact_angle, FINE.n_side, 6, 3};
+  for (float slope_deg : {10.0f, 30.0f}) {
+    for (float direction : {0.0f, 0.9f, 2.4f}) {
+      const float slope = tanf(slope_deg * PI / 180.0f);
+      const float a = slope * cosf(direction);
+      const float b = slope * sinf(direction);
+      fill([a, b](float x, float y) { return a * (x - 3.0f) + b * (y - 5.0f); });
+      for (float yaw : {0.6f, -1.3f, 3.0f}) {
+        const Placement placement = {3.1f, 4.8f, yaw, {0.0f, 0.0f, 0.0f, 0.0f}};
+        const float g_f = a * cosf(yaw) + b * sinf(yaw);
+        const float g_l = -a * sinf(yaw) + b * cosf(yaw);
+        const float pitch = -atanf(g_f);
+        const float roll = atanf(g_l * cosf(pitch));
+        const float z = a * (placement.x - 3.0f) + b * (placement.y - 5.0f) +
+                        HELHEST.wheel_radius * sqrtf(1.0f + g_f * g_f) +
+                        0.5f * wide.wheel_width * fabsf(g_l);
+
+        char name[64];
+        snprintf(name, sizeof name, "%2.0f deg to %.1f, yaw %4.1f", slope_deg, direction, yaw);
+        TripleRest got = settle_on_three_wheels(map, wide, placement, settings, HELHEST_TRIPLE);
+        check_rest(name, got.rest, z, pitch, roll, true);
+      }
+    }
+  }
+}
+
 // TEST 8: a step between the front axle and the rear wheel.
 // The front wheels stand on the upper level and the rear wheel on the lower one, each on locally
 // flat ground, so every hub is one radius above its own level. Seen from the side, the rear hub
@@ -345,7 +379,7 @@ void test_settle_one_round() {
 // rear hub moves forward as the body pitches, so this needs the refinement rounds.
 void test_settle_step() {
   printf("settle: step between the axles\n");
-  const SettleSettings settings = {30.0f * PI / 180.0f, 64, 20};
+  const SettleSettings settings = {30.0f * PI / 180.0f, 64, 20, 1};
   const float upper = 1.5f;
   const float drop = 0.3f;
   const float want_pitch = -asinf(drop / HELHEST_REAR);
@@ -372,7 +406,7 @@ void test_settle_cliff() {
   const Placement placement = {4.0f, 5.0f, 0.0f, {}};
 
   for (int n_rounds = 1; n_rounds <= 6; ++n_rounds) {
-    SettleSettings settings = {30.0f * PI / 180.0f, 64, n_rounds};
+    SettleSettings settings = {30.0f * PI / 180.0f, 64, n_rounds, 1};
     char name[40];
     snprintf(name, sizeof(name), "valid after %d round(s)", n_rounds);
     check_flag(name,
@@ -399,8 +433,9 @@ void test_settle_hubs_at_required_heights() {
     for (int k = 0; k < 3; ++k) {
       int i = triple.index[k];
       Vec3 hub = body_to_map(pose, {robot.wheels[i].x, robot.wheels[i].y, 0.0f});
-      WheelContact contact = wheel_contact(map, hub.x, hub.y, placement.yaw + placement.steer[i],
-                                           robot.wheel_radius, FINE.max_contact_angle, FINE.n_side);
+      WheelContact contact =
+          wheel_contact(map, hub.x, hub.y, placement.yaw + placement.steer[i], robot.wheel_radius,
+                        robot.wheel_width, FINE.max_contact_angle, FINE.n_side, FINE.n_across);
       worst = fmaxf(worst, fabsf(hub.z - contact.center_height));
     }
     check_small(name, worst, TOLERANCE);
@@ -421,8 +456,8 @@ void test_settle_converged() {
   printf("settle: 10 rounds against 40 rounds, uneven ground\n");
   fill(bumps);
   const Placement placement = {3.4f, 5.2f, -2.1f, {0.6f, -0.4f, 1.0f, -0.8f}};
-  const SettleSettings few = {FINE.max_contact_angle, FINE.n_side, 10};
-  const SettleSettings many = {FINE.max_contact_angle, FINE.n_side, 40};
+  const SettleSettings few = {FINE.max_contact_angle, FINE.n_side, 10, 1};
+  const SettleSettings many = {FINE.max_contact_angle, FINE.n_side, 40, 1};
 
   BodyRest want = settle_on_three_wheels(map, TAROS, placement, many, {{0, 1, 3}}).rest;
   BodyRest got = settle_on_three_wheels(map, TAROS, placement, few, {{0, 1, 3}}).rest;
@@ -503,8 +538,9 @@ void fill_corner_bump(float cx, float cy, float sign_x, float sign_y, float grou
 float gap_by_hand(const Robot& robot, const Placement& placement, BodyRest rest, int wheel) {
   BodyPose pose = {placement.x, placement.y, rest.z, placement.yaw, rest.pitch, rest.roll};
   Vec3 hub = body_to_map(pose, {robot.wheels[wheel].x, robot.wheels[wheel].y, 0.0f});
-  WheelContact contact = wheel_contact(map, hub.x, hub.y, placement.yaw + placement.steer[wheel],
-                                       robot.wheel_radius, FINE.max_contact_angle, FINE.n_side);
+  WheelContact contact =
+      wheel_contact(map, hub.x, hub.y, placement.yaw + placement.steer[wheel], robot.wheel_radius,
+                    robot.wheel_width, FINE.max_contact_angle, FINE.n_side, FINE.n_across);
   return hub.z - contact.center_height;
 }
 
@@ -828,7 +864,7 @@ void test_last_step_flat() {
   fill([&](float, float) { return ground; });
   const Placement placement = {3.0f, 5.0f, 0.6f, {}};
   auto last_step = [&](const Robot& robot, int n_rounds) {
-    SettleSettings settings = {FINE.max_contact_angle, FINE.n_side, n_rounds};
+    SettleSettings settings = {FINE.max_contact_angle, FINE.n_side, n_rounds, 1};
     return settle_on_three_wheels(map, robot, placement, settings, {{0, 1, 2}}).last_step;
   };
 
@@ -872,8 +908,8 @@ void test_last_step_is_the_change() {
   for (const Case& c : cases) {
     fill(c.terrain);
     for (int k : {2, 3, 4}) {
-      SettleSettings before = {FINE.max_contact_angle, 64, k - 1};
-      SettleSettings after = {FINE.max_contact_angle, 64, k};
+      SettleSettings before = {FINE.max_contact_angle, 64, k - 1, 1};
+      SettleSettings after = {FINE.max_contact_angle, 64, k, 1};
       TripleRest a = settle_on_three_wheels(map, c.robot, c.placement, before, {{0, 1, 2}});
       TripleRest b = settle_on_three_wheels(map, c.robot, c.placement, after, {{0, 1, 2}});
       char name[60];
@@ -900,7 +936,7 @@ void test_last_step_separates() {
   const Placement swinging = {5.446f, 4.236f, -0.436f, {}};
   for (int n_side : {16, 512}) {
     for (int n_rounds : {6, 7, 40, 41}) {
-      SettleSettings settings = {FINE.max_contact_angle, n_side, n_rounds};
+      SettleSettings settings = {FINE.max_contact_angle, n_side, n_rounds, 1};
       TripleRest rest = settle_on_three_wheels(map, TAROS, swinging, settings, {{0, 1, 2}});
       char name[60];
       snprintf(name, sizeof(name), "plateau, %d samples, %d rounds", n_side, n_rounds);
@@ -1028,6 +1064,45 @@ void test_clearance_extent() {
       check_value(name, body_clearance(map, robot, placement, rest),
                   spot.inside ? clear - SPIKE : clear);
     }
+  }
+}
+
+// TEST 28b: an underside of several rectangles. The clearance is the smallest over all of them,
+// each at its own height, and a rectangle may be in any slot. The second rectangle is ahead of
+// TEST_BELLY and 0.04 higher: 3 by 3 points, x from 1.0 to 1.2, y from -0.1 to 0.1.
+void test_clearance_several() {
+  printf("clearance: an underside of two rectangles\n");
+  const float ground = 0.4f;
+  const float z = 1.0f;
+  const Belly ahead = {1.0f, 1.2f, -0.1f, 0.1f, -0.10f, 3, 3};
+  const float clear_first = z + TEST_BELLY.z - ground;  // 0.46
+  const float clear_ahead = z + ahead.z - ground;       // 0.50
+  Robot robot = with_belly(TAROS, TEST_BELLY);
+  robot.bellies[1] = ahead;
+  Robot only_last = TAROS;
+  only_last.bellies[MAX_BELLIES - 1] = ahead;
+  const Placement placement = {ON_CELL_X, ON_CELL_Y, 0.0f, {}};
+
+  struct Spot {
+    const char* name;
+    float x, y;        // in the body frame
+    float both, last;  // the clearance with both rectangles, and with the second one alone
+  };
+  const Spot spots[] = {
+      {"spike under the first", 0.0f, 0.0f, clear_first - SPIKE, clear_ahead},
+      {"spike under the second", 1.2f, 0.1f, clear_ahead - SPIKE, clear_ahead - SPIKE},
+      {"spike between the two", 0.85f, 0.0f, clear_first, clear_ahead},
+      {"spike beside the second", 1.1f, 0.3f, clear_first, clear_ahead},
+  };
+  for (const Spot& spot : spots) {
+    fill_spike(ground, ON_CELL_X + spot.x, ON_CELL_Y + spot.y);
+    char name[80];
+    TripleRest rest = level_rest(z);
+    snprintf(name, sizeof(name), "%s, both rectangles", spot.name);
+    check_value(name, body_clearance(map, robot, placement, rest), spot.both);
+    rest = level_rest(z);
+    snprintf(name, sizeof(name), "%s, the second alone in the last slot", spot.name);
+    check_value(name, body_clearance(map, only_last, placement, rest), spot.last);
   }
 }
 
@@ -1172,6 +1247,7 @@ int main() {
   test_settle_plane();
   test_settle_plane_steered();
   test_settle_one_round();
+  test_settle_plane_wide_wheels();
   test_settle_step();
   test_settle_cliff();
   test_settle_hubs_at_required_heights();
@@ -1193,6 +1269,7 @@ int main() {
   test_last_step_invalid();
   test_clearance_level();
   test_clearance_extent();
+  test_clearance_several();
   test_clearance_between_samples();
   test_clearance_plane();
   test_clearance_in_settle();

@@ -1,11 +1,13 @@
 // Tests for wheel_contact. Every expected value comes from geometry, not from another
 // implementation: a wheel on flat ground, a wheel on a plane (where the resting height has a
-// closed form), a symmetry of the sample set, and the reach of the samples at the map edge.
+// closed form), a symmetry of the sample set, the reach of the samples at the map edge, and the
+// width of the wheel (a plane sloping across it, a ridge beside it).
 //
 // Runs on the CPU: wheel_contact is __host__ __device__, so the same code runs in a kernel.
 
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 
 #include "robot/wheel.cuh"
 
@@ -17,11 +19,11 @@ const float PI = 3.14159265358979f;
 // The map covers x from -1 to 5 and y from 2 to 6.
 const int NX = 120;
 const int NY = 80;
-const float CELL = 0.05f;  // [m]
+const float CELL = 0.05f;   // [m]
 const float X_MIN = -1.0f;  // [m]
-const float Y_MIN = 2.0f;  // [m]
+const float Y_MIN = 2.0f;   // [m]
 
-const float RADIUS = 0.3f;  // [m]
+const float RADIUS = 0.3f;                            // [m]
 const float MAX_CONTACT_ANGLE = 70.0f * PI / 180.0f;  // [rad]
 
 const float TOLERANCE = 1e-5f;  // [m] and [rad]
@@ -51,9 +53,10 @@ void check(const char* name, WheelContact got, float want_height, float want_ang
   if (!ok) {
     ++failures;
   }
-  printf("  %-30s height %9.6f (want %9.6f)  angle %8.5f (want %8.5f)  in_bounds %d (want %d)  %s\n",
-         name, got.center_height, want_height, got.contact_angle, want_angle, got.in_bounds,
-         want_in_bounds, ok ? "ok" : "FAIL");
+  printf(
+      "  %-30s height %9.6f (want %9.6f)  angle %8.5f (want %8.5f)  in_bounds %d (want %d)  %s\n",
+      name, got.center_height, want_height, got.contact_angle, want_angle, got.in_bounds,
+      want_in_bounds, ok ? "ok" : "FAIL");
 }
 
 // TEST 1: flat ground at height c.
@@ -65,15 +68,15 @@ void test_flat() {
   const float y = 4.56f;
 
   fill_plane(0.0f, 0.0f, 0.4f);
-  check("heading +x", wheel_contact(map, x, y, 0.0f, RADIUS, MAX_CONTACT_ANGLE, 8),
+  check("heading +x", wheel_contact(map, x, y, 0.0f, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1),
         0.4f + RADIUS, 0.0f, TOLERANCE, true);
-  check("heading +y", wheel_contact(map, x, y, PI / 2, RADIUS, MAX_CONTACT_ANGLE, 8),
+  check("heading +y", wheel_contact(map, x, y, PI / 2, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1),
         0.4f + RADIUS, 0.0f, TOLERANCE, true);
-  check("arbitrary heading", wheel_contact(map, x, y, -2.5f, RADIUS, MAX_CONTACT_ANGLE, 8),
+  check("arbitrary heading", wheel_contact(map, x, y, -2.5f, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1),
         0.4f + RADIUS, 0.0f, TOLERANCE, true);
 
   fill_plane(0.0f, 0.0f, -2.0f);
-  check("ground below zero", wheel_contact(map, x, y, 0.7f, RADIUS, MAX_CONTACT_ANGLE, 8),
+  check("ground below zero", wheel_contact(map, x, y, 0.7f, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1),
         -2.0f + RADIUS, 0.0f, TOLERANCE, true);
 }
 
@@ -85,7 +88,7 @@ void test_flat() {
 //
 // where h0 is the plane height under the center. This is largest at theta = atan(g): the wheel
 // touches a slope ahead of its center, and rests at h0 + r * sqrt(1 + g^2).
-const float PLANE_A = 0.3f;  // slope along x; different from B so the axes cannot be confused
+const float PLANE_A = 0.3f;   // slope along x; different from B so the axes cannot be confused
 const float PLANE_B = -0.2f;  // slope along y
 const float PLANE_C = 1.0f;
 
@@ -105,7 +108,7 @@ void test_plane_many_samples() {
 
   auto check_heading = [&](const char* name, float yaw) {
     float g = slope_along(yaw);
-    check(name, wheel_contact(map, x, y, yaw, RADIUS, MAX_CONTACT_ANGLE, n_side),
+    check(name, wheel_contact(map, x, y, yaw, RADIUS, 0.0f, MAX_CONTACT_ANGLE, n_side, 1),
           h0 + RADIUS * sqrtf(1.0f + g * g), atanf(g), angle_tolerance, true);
   };
 
@@ -135,7 +138,7 @@ void test_plane_few_samples() {
     float step = MAX_CONTACT_ANGLE / n_side;
     float nearest = roundf(atanf(g) / step) * step;
     float delta = nearest - atanf(g);
-    check(name, wheel_contact(map, x, y, yaw, RADIUS, MAX_CONTACT_ANGLE, n_side),
+    check(name, wheel_contact(map, x, y, yaw, RADIUS, 0.0f, MAX_CONTACT_ANGLE, n_side, 1),
           h0 + RADIUS * sqrtf(1.0f + g * g) * cosf(delta), nearest, TOLERANCE, true);
   };
 
@@ -165,8 +168,9 @@ void test_reversed_heading() {
   }
 
   auto check_at = [&](const char* name, float x, float y, float yaw) {
-    WheelContact forward = wheel_contact(map, x, y, yaw, RADIUS, MAX_CONTACT_ANGLE, 8);
-    WheelContact reversed = wheel_contact(map, x, y, yaw + PI, RADIUS, MAX_CONTACT_ANGLE, 8);
+    WheelContact forward = wheel_contact(map, x, y, yaw, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1);
+    WheelContact reversed =
+        wheel_contact(map, x, y, yaw + PI, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1);
     check(name, reversed, forward.center_height, -forward.contact_angle, TOLERANCE, true);
   };
 
@@ -186,12 +190,12 @@ void test_in_bounds() {
   fill_plane(0.0f, 0.0f, c);
   const float x_max = X_MIN + NX * CELL;
   const float reach = RADIUS * sinf(MAX_CONTACT_ANGLE);  // about 0.28 m
-  const float margin = 0.01f;  // [m]
+  const float margin = 0.01f;                            // [m]
   const float y_mid = 4.0f;
 
   auto check_at = [&](const char* name, float x, float y, float yaw, bool want_in_bounds) {
-    check(name, wheel_contact(map, x, y, yaw, RADIUS, MAX_CONTACT_ANGLE, 8), c + RADIUS, 0.0f,
-          TOLERANCE, want_in_bounds);
+    check(name, wheel_contact(map, x, y, yaw, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1), c + RADIUS,
+          0.0f, TOLERANCE, want_in_bounds);
   };
 
   check_at("middle of the map", 2.0f, y_mid, 0.0f, true);
@@ -204,12 +208,184 @@ void test_in_bounds() {
   check_at("center outside the map", X_MIN - 1.0f, y_mid, 0.0f, false);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The width of the wheel
+// ---------------------------------------------------------------------------------------------
+
+const float WIDTH = 0.10f;  // [m]
+
+// TEST 6: a wide wheel on a plane.
+// Each line of rim samples is the centerline moved sideways, and on a plane moving sideways by d
+// changes every height by d times the slope across the wheel. So the line on the higher edge
+// wins, and the wheel sits half its width times that slope higher than a thin disc with the same
+// samples, with the same contact angle. The slope across is measured over the ground, because
+// the wheel is upright.
+void test_width_on_a_plane() {
+  printf("width: a plane sloping across the wheel\n");
+  const float a = 0.30f;
+  const float b = -0.18f;
+  fill_plane(a, b, 0.7f);
+  const float x = 2.1f;
+  const float y = 4.2f;
+  for (float yaw : {0.0f, PI / 2, 0.8f, -2.3f, 3.0f}) {
+    const float across = -a * sinf(yaw) + b * cosf(yaw);  // rise per meter to the left
+    WheelContact thin = wheel_contact(map, x, y, yaw, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1);
+    for (int n_across : {2, 3, 5}) {
+      char name[64];
+      snprintf(name, sizeof name, "yaw %4.1f, %d lines", yaw, n_across);
+      check(name, wheel_contact(map, x, y, yaw, RADIUS, WIDTH, MAX_CONTACT_ANGLE, 8, n_across),
+            thin.center_height + 0.5f * WIDTH * fabsf(across), thin.contact_angle, TOLERANCE, true);
+    }
+  }
+}
+
+// TEST 7: a ridge one cell wide beside the wheel.
+// Flat ground with one raised row of cells, the wheel rolling along it. Between cell centers the
+// height is interpolated, so across the ridge the ground is a tent: `ridge` high on the row's
+// center line and back to the ground one cell to either side. The wheel rests on the highest
+// point under any of its lines, and that point is under the bottom of the wheel because the
+// ground does not change along the rolling direction.
+void test_width_beside_a_ridge() {
+  printf("width: a ridge beside the wheel\n");
+  const float ground = 0.2f;
+  const float ridge = 0.06f;
+  auto tent = [&](float distance) { return ridge * fmaxf(0.0f, 1.0f - fabsf(distance) / CELL); };
+
+  // The ridge along x in row 40, then along y in column 60, so that both axes are tested
+  for (int along_y = 0; along_y < 2; ++along_y) {
+    for (int iy = 0; iy < NY; ++iy) {
+      for (int ix = 0; ix < NX; ++ix) {
+        bool on_ridge = along_y ? ix == 60 : iy == 40;
+        heights[iy * NX + ix] = ground + (on_ridge ? ridge : 0.0f);
+      }
+    }
+    // `left` is how far the ridge is to the left of the wheel's centerline [m]
+    for (float left : {0.0f, 0.02f, 0.05f, 0.07f, 0.12f, -0.05f, -0.07f, -0.12f}) {
+      float x, y, yaw;
+      if (along_y) {
+        yaw = PI / 2;  // rolling along +y; the left of the wheel is -x
+        x = center_x(60) + left;
+        y = 4.0f;
+      } else {
+        yaw = 0.0f;  // rolling along +x; the left of the wheel is +y
+        x = 2.0f;
+        y = center_y(40) - left;
+      }
+      char name[64];
+      const char* axis = along_y ? "along y" : "along x";
+
+      snprintf(name, sizeof name, "%s, ridge %+.2f, thin", axis, left);
+      check(name, wheel_contact(map, x, y, yaw, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1),
+            ground + RADIUS + tent(left), 0.0f, TOLERANCE, true);
+
+      // Three lines: at -WIDTH/2, 0 and +WIDTH/2 to the left of the centerline
+      float highest =
+          fmaxf(tent(left), fmaxf(tent(left - 0.5f * WIDTH), tent(left + 0.5f * WIDTH)));
+      snprintf(name, sizeof name, "%s, ridge %+.2f, 3 lines", axis, left);
+      check(name, wheel_contact(map, x, y, yaw, RADIUS, WIDTH, MAX_CONTACT_ANGLE, 8, 3),
+            ground + RADIUS + highest, 0.0f, TOLERANCE, true);
+
+      // Two lines are the two edges only: a ridge under the middle of the tread, one cell wide,
+      // passes between them. This is why the lines must not be further apart than a cell.
+      float edges = fmaxf(tent(left - 0.5f * WIDTH), tent(left + 0.5f * WIDTH));
+      snprintf(name, sizeof name, "%s, ridge %+.2f, 2 lines", axis, left);
+      check(name, wheel_contact(map, x, y, yaw, RADIUS, WIDTH, MAX_CONTACT_ANGLE, 8, 2),
+            ground + RADIUS + edges, 0.0f, TOLERANCE, true);
+    }
+  }
+}
+
+// TEST 8: what must not change. One line is the thin disc whatever the width, and a width of
+// zero is the thin disc however many lines there are: bit for bit, on ground with no symmetry.
+// And a wide wheel turned by half a turn covers the same ground, so it rests at the same height.
+void test_width_same_as_thin() {
+  printf("width: one line, or no width, is the thin disc\n");
+  for (int iy = 0; iy < NY; ++iy) {
+    for (int ix = 0; ix < NX; ++ix) {
+      float x = center_x(ix);
+      float y = center_y(iy);
+      heights[iy * NX + ix] = 0.2f * sinf(2.3f * x) * cosf(1.9f * y) + 0.1f * sinf(5.1f * x + y);
+    }
+  }
+  int one_line_differs = 0;
+  int no_width_differs = 0;
+  int wide_is_lower = 0;
+  int wide_is_higher = 0;
+  float worst_reversed = 0.0f;
+  int n = 0;
+  for (float x = 0.0f; x < 4.0f; x += 0.37f) {
+    for (float y = 3.0f; y < 5.0f; y += 0.29f) {
+      for (float yaw : {0.0f, 0.7f, -1.9f, 2.8f}) {
+        WheelContact thin = wheel_contact(map, x, y, yaw, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 1);
+        WheelContact one_line =
+            wheel_contact(map, x, y, yaw, RADIUS, WIDTH, MAX_CONTACT_ANGLE, 8, 1);
+        WheelContact no_width =
+            wheel_contact(map, x, y, yaw, RADIUS, 0.0f, MAX_CONTACT_ANGLE, 8, 3);
+        WheelContact wide = wheel_contact(map, x, y, yaw, RADIUS, WIDTH, MAX_CONTACT_ANGLE, 8, 3);
+        WheelContact reversed =
+            wheel_contact(map, x, y, yaw + PI, RADIUS, WIDTH, MAX_CONTACT_ANGLE, 8, 3);
+        one_line_differs += one_line.center_height != thin.center_height ||
+                            one_line.contact_angle != thin.contact_angle;
+        no_width_differs += no_width.center_height != thin.center_height ||
+                            no_width.contact_angle != thin.contact_angle;
+        // The middle line of three is the thin disc, so a wide wheel is never lower
+        wide_is_lower += wide.center_height < thin.center_height;
+        wide_is_higher += wide.center_height > thin.center_height + 1e-4f;
+        worst_reversed = fmaxf(worst_reversed, fabsf(reversed.center_height - wide.center_height));
+        ++n;
+      }
+    }
+  }
+  auto check_number = [](const char* name, int got, bool ok) {
+    if (!ok) {
+      ++failures;
+    }
+    printf("  %-44s %d  %s\n", name, got, ok ? "ok" : "FAIL");
+  };
+  check_number("wheels tested", n, n > 300);
+  check_number("one line differs from the thin disc", one_line_differs, one_line_differs == 0);
+  check_number("no width differs from the thin disc", no_width_differs, no_width_differs == 0);
+  check_number("a wide wheel lower than the thin disc", wide_is_lower, wide_is_lower == 0);
+  // The test is only worth something if the width matters on this ground
+  check_number("a wide wheel higher by over 0.1 mm", wide_is_higher, wide_is_higher > n / 4);
+  bool reversed_ok = worst_reversed < TOLERANCE;
+  if (!reversed_ok) {
+    ++failures;
+  }
+  printf("  %-44s %.2e  %s\n", "largest change when turned half a turn [m]", worst_reversed,
+         reversed_ok ? "ok" : "FAIL");
+}
+
+// TEST 9: a wide wheel reaches half its width sideways, so in_bounds flips that far from an
+// edge the wheel rolls along.
+void test_width_in_bounds() {
+  printf("width: in_bounds beside the map edge\n");
+  const float c = 0.4f;
+  fill_plane(0.0f, 0.0f, c);
+  const float margin = 0.01f;  // [m]
+  auto check_at = [&](const char* name, float y, float width, int n_across, bool want) {
+    check(name, wheel_contact(map, 2.0f, y, 0.0f, RADIUS, width, MAX_CONTACT_ANGLE, 8, n_across),
+          c + RADIUS, 0.0f, TOLERANCE, want);
+  };
+  check_at("thin, just inside the edge", Y_MIN + margin, 0.0f, 1, true);
+  check_at("wide, its edge just inside", Y_MIN + 0.5f * WIDTH + margin, WIDTH, 3, true);
+  check_at("wide, its edge just outside", Y_MIN + 0.5f * WIDTH - margin, WIDTH, 3, false);
+  check_at("wide, two lines, edge outside", Y_MIN + 0.5f * WIDTH - margin, WIDTH, 2, false);
+  const float y_max = Y_MIN + NY * CELL;
+  check_at("wide, the other edge just outside", y_max - 0.5f * WIDTH + margin, WIDTH, 3, false);
+  check_at("wide, the other edge just inside", y_max - 0.5f * WIDTH - margin, WIDTH, 3, true);
+}
+
 int main() {
   test_flat();
   test_plane_many_samples();
   test_plane_few_samples();
   test_reversed_heading();
   test_in_bounds();
+  test_width_on_a_plane();
+  test_width_beside_a_ridge();
+  test_width_same_as_thin();
+  test_width_in_bounds();
 
   if (failures == 0) {
     printf("test_wheel: all checks passed\n");

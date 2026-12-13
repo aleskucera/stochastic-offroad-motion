@@ -325,7 +325,7 @@ void fill(Terrain terrain) {
   }
 }
 
-const SettleSettings FINE = {70.0f * PI / 180.0f, 512, 20};
+const SettleSettings FINE = {70.0f * PI / 180.0f, 512, 20, 1};
 const Limits ROOMY = {-0.5f, 0.5f, -0.5f, 0.5f, 0.05f};
 const Placement PLACEMENT = {3.0f, 5.0f, 0.0f, {}};
 const float GROUND = 0.4f;
@@ -355,7 +355,7 @@ void test_settle_flat() {
     check_value("  roll_max", got.roll_max, 0.0f);
     check_value("  pitch_min", got.pitch_min, 0.0f);
     check_value("  pitch_max", got.pitch_max, 0.0f);
-    check_value("  clearance", got.clearance, robot.wheel_radius + robot.belly.z);
+    check_value("  clearance", got.clearance, robot.wheel_radius + robot.bellies[0].z);
     check_value("  rocking_gap", got.rocking_gap, 0.0f);
     check_value("  last_step", got.last_step, 0.0f);
     check_flag("  valid", got.valid, 1);
@@ -433,7 +433,7 @@ void test_settle_six_wheels() {
   printf("summary through settle: six wheels, against every triple\n");
   fill(bumps);
   const Robot robot = with_limits(SIX, {-1.0f, 1.0f, -1.0f, 1.0f, 0.0f});
-  const SettleSettings settings = {70.0f * PI / 180.0f, 64, 12};
+  const SettleSettings settings = {70.0f * PI / 180.0f, 64, 12, 1};
 
   unsigned int state = 3;
   auto random_between = [&](float low, float high) {

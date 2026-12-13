@@ -21,7 +21,8 @@ const som::Robot HELHEST = {
     {{0.0f, HELHEST_HALF_TRACK}, {0.0f, -HELHEST_HALF_TRACK}, {-HELHEST_REAR, 0.0f}, {0.0f, 0.0f}},
     3,
     0.35f,
-    NO_BELLY,
+    0.0f,  // wheel_width: the thin disc that the closed forms describe
+    {NO_BELLY},
     NO_LIMITS};
 
 // Taros: four wheels, origin at the center. Wheel order: front left, front right, rear left,
@@ -31,7 +32,8 @@ const float TAROS_TRACK = 1.5f;      // [m]
 const som::Robot TAROS = {{{1.0f, 0.75f}, {1.0f, -0.75f}, {-1.0f, 0.75f}, {-1.0f, -0.75f}},
                           4,
                           0.39f,
-                          NO_BELLY,
+                          0.0f,  // wheel_width: the thin disc that the closed forms describe
+                          {NO_BELLY},
                           NO_LIMITS};
 
 // A rigid robot with six wheels in two rows: Taros with a middle axle. Wheel order: front left,
@@ -40,7 +42,8 @@ const som::Robot SIX = {
     {{1.0f, 0.75f}, {1.0f, -0.75f}, {0.0f, 0.75f}, {0.0f, -0.75f}, {-1.0f, 0.75f}, {-1.0f, -0.75f}},
     6,
     0.39f,
-    NO_BELLY,
+    0.0f,  // wheel_width: the thin disc that the closed forms describe
+    {NO_BELLY},
     NO_LIMITS};
 
 // Gentle bumps with no symmetry, for the tests that have no closed form.
@@ -60,7 +63,7 @@ const som::Belly HELHEST_BELLY = {-0.6f, 0.1f, -0.25f, 0.25f, -0.15f, 8, 6};
 const som::Belly TAROS_BELLY = {-0.9f, 0.9f, -0.5f, 0.5f, -0.14f, 19, 11};
 
 inline som::Robot with_belly(som::Robot robot, som::Belly belly) {
-  robot.belly = belly;
+  robot.bellies[0] = belly;
   return robot;
 }
 

@@ -25,7 +25,7 @@ void check_problem(const char* name, const char* got, const char* want) {
 }
 
 const Limits GOOD_LIMITS = {-0.4f, 0.5f, -0.6f, 0.5f, 0.05f};
-const SettleSettings GOOD_SETTINGS = {70.0f * PI / 180.0f, 16, 6};
+const SettleSettings GOOD_SETTINGS = {70.0f * PI / 180.0f, 16, 6, 1};
 
 Robot good_robot() { return with_limits(with_belly(TAROS, TAROS_BELLY), GOOD_LIMITS); }
 
@@ -43,10 +43,17 @@ void test_fine() {
   settings.max_contact_angle = PI / 2;
   settings.n_side = 1;
   settings.n_rounds = 1;
+  settings.n_across = 1;
   check_problem("smallest counts, a quarter turn", settings_problem(settings), nullptr);
+  settings.n_across = 5;
+  check_problem("five lines across the tread", settings_problem(settings), nullptr);
   Robot robot = good_robot();
-  robot.belly.nx = 2;
-  robot.belly.ny = 2;
+  robot.wheel_width = 0.0f;
+  check_problem("a thin wheel", robot_problem(robot), nullptr);
+  robot.wheel_width = 0.3f;
+  check_problem("a wide wheel", robot_problem(robot), nullptr);
+  robot.bellies[0].nx = 2;
+  robot.bellies[0].ny = 2;
   check_problem("the smallest belly grid", robot_problem(robot), nullptr);
   robot.limits.clearance_min = -0.02f;  // a robot that may drag its belly a little
   check_problem("a negative clearance limit", robot_problem(robot), nullptr);
@@ -58,6 +65,14 @@ void test_wheels() {
   Robot robot = good_robot();
   robot.n_wheels = 2;
   check_problem("two wheels", robot_problem(robot), "n_wheels");
+  robot = good_robot();
+  robot.wheel_width = -0.1f;
+  check_problem("a negative wheel width", robot_problem(robot), "wheel_width");
+  robot.wheel_width = NAN;
+  check_problem("a wheel width that is not a number", robot_problem(robot), "wheel_width");
+  robot.wheel_width = INFINITY;
+  check_problem("an infinite wheel width", robot_problem(robot), "wheel_width");
+  robot = good_robot();
   robot.n_wheels = MAX_WHEELS + 1;
   check_problem("one wheel too many", robot_problem(robot), "n_wheels");
   robot.n_wheels = 0;
@@ -99,28 +114,43 @@ void test_wheels() {
 void test_belly() {
   printf("check: belly\n");
   Robot robot = good_robot();
-  robot.belly.nx = 1;
+  robot.bellies[0].nx = 1;
   check_problem("one sample along x", robot_problem(robot), "belly.nx");
   robot = good_robot();
-  robot.belly.ny = 0;
+  robot.bellies[0].ny = 0;
   check_problem("samples along x only", robot_problem(robot), "belly.nx");
   robot = good_robot();
-  robot.belly.nx = -3;
+  robot.bellies[0].nx = -3;
   check_problem("a negative sample count", robot_problem(robot), "belly.nx");
 
   robot = good_robot();
-  robot.belly.x_min = robot.belly.x_max;
+  robot.bellies[0].x_min = robot.bellies[0].x_max;
   check_problem("no length", robot_problem(robot), "x_min < x_max");
   robot = good_robot();
-  robot.belly.y_min = 0.5f;
-  robot.belly.y_max = -0.5f;
+  robot.bellies[0].y_min = 0.5f;
+  robot.bellies[0].y_max = -0.5f;
   check_problem("left and right swapped", robot_problem(robot), "y_min < y_max");
   robot = good_robot();
-  robot.belly.z = NAN;
+  robot.bellies[0].z = NAN;
   check_problem("height not a number", robot_problem(robot), "belly dimension");
   robot = good_robot();
-  robot.belly.x_max = INFINITY;
+  robot.bellies[0].x_max = INFINITY;
   check_problem("infinite length", robot_problem(robot), "belly dimension");
+
+  // Every rectangle is checked, and an unused one may come before a used one
+  robot = good_robot();
+  robot.bellies[1] = TAROS_BELLY;
+  check_problem("two rectangles", robot_problem(robot), nullptr);
+  robot.bellies[1].ny = 1;
+  check_problem("one sample along y in the second rectangle", robot_problem(robot), "belly.nx");
+  robot = good_robot();
+  robot.bellies[MAX_BELLIES - 1] = TAROS_BELLY;
+  robot.bellies[MAX_BELLIES - 1].z = NAN;
+  check_problem("height of the last rectangle not a number", robot_problem(robot),
+                "belly dimension");
+  robot = with_limits(TAROS, GOOD_LIMITS);
+  robot.bellies[MAX_BELLIES - 1] = TAROS_BELLY;
+  check_problem("only the last rectangle used", robot_problem(robot), nullptr);
 }
 
 // TEST 4: the limits.
@@ -175,6 +205,11 @@ void test_settings() {
   check_problem("no rounds", settings_problem(settings), "n_rounds");
   settings.n_rounds = -1;
   check_problem("negative rounds", settings_problem(settings), "n_rounds");
+  settings = GOOD_SETTINGS;
+  settings.n_across = 0;
+  check_problem("no lines across the tread", settings_problem(settings), "n_across");
+  settings.n_across = -2;
+  check_problem("a negative number of lines", settings_problem(settings), "n_across");
 }
 
 int main() {

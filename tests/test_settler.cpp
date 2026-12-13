@@ -33,7 +33,7 @@ const float X_MIN = -1.0f;  // [m]
 const float Y_MIN = 2.0f;   // [m]
 
 // What a planner would use, not the fine settings of test_settle.cpp
-const SettleSettings SETTINGS = {70.0f * PI / 180.0f, 16, 6};
+const SettleSettings SETTINGS = {70.0f * PI / 180.0f, 16, 6, 1};
 
 const int N_PLACEMENTS = 4000;
 

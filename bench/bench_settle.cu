@@ -37,7 +37,7 @@ const float X_MIN = 0.0f;  // [m]
 const float Y_MIN = 0.0f;  // [m]
 
 // The same settings as test_settler.cpp
-const SettleSettings SETTINGS = {70.0f * PI / 180.0f, 16, 6};
+const SettleSettings SETTINGS = {70.0f * PI / 180.0f, 16, 6, 1};
 
 const int REPEATS = 7;
 
