@@ -14,16 +14,19 @@ struct WheelContact {
 
 // Rests one wheel on the terrain and returns the height of its center.
 //
-// The wheel is a thin upright disc: it has no width and does not lean. The rim is sampled at
-// 2 * n_side + 1 angles spread evenly from -max_contact_angle to +max_contact_angle, so the
-// bottom of the wheel is always one of the samples.
+// The wheel is an upright cylinder: it does not lean. Its tread is sampled on n_across lines
+// spread evenly across the width, from one face to the other, and each line at 2 * n_side + 1
+// angles spread evenly from -max_contact_angle to +max_contact_angle, so the bottom of the wheel
+// is always one of the samples. A single line runs down the middle: the thin disc.
 //
 //   x, y              position of the wheel center in the map frame [m]
 //   yaw               rolling direction, measured from the map's +x axis, counterclockwise
 //                     seen from above [rad]
 //   radius            wheel radius [m], must be positive
+//   width             wheel width [m]; 0 for a thin disc
 //   max_contact_angle steepest rim angle that counts as a contact [rad], between 0 and pi/2
 //   n_side            samples on each side of the bottom, must be at least 1
+//   n_across          lines across the tread, must be at least 1
 __host__ __device__ inline WheelContact wheel_contact(const HeightMap& m, float x, float y,
                                                       float yaw, float radius, float width,
                                                       float max_contact_angle, int n_side,
