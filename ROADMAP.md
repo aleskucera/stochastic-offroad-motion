@@ -60,7 +60,10 @@ settler.settle(placements, n, results);  // whenever the planner has poses to ch
 
 - The robot is a rigid body with 3 to 6 wheels of one radius. All hubs lie in the body's
   `z = 0` plane. There is no suspension.
-- A wheel is a thin upright disc. It does not lean when the body rolls.
+- A wheel is an upright cylinder of the robot's `wheel_width`; a width of 0 is a thin disc. It
+  does not lean when the body rolls.
+- The underside of the body is up to four flat rectangles, each at its own height. No rectangle
+  lies under a wheel: the ground a wheel stands on must not count against the clearance.
 - Body frame: x forward, y left, z up. Rotation order yaw, pitch, roll. A nose-up body has
   negative pitch.
 - A rigid body stands on three wheels. A robot with `n` wheels has at most `n - 2` rests on
@@ -81,6 +84,8 @@ src/
              settle_kernel.cuh, settle_kernel.cu
 tests/       one test program per part, and test_helpers.hpp with the shared robots and terrains
 bench/       timing programs, run by hand
+docs/        renders of the robots with the library's wheels, underside and limits drawn over
+             their 3D models
 ```
 
 - `.cuh` is shared math or the GPU interface, `.cu` is compiled by `nvcc`, `.hpp` and `.cpp` are
@@ -93,16 +98,18 @@ bench/       timing programs, run by hand
 The deterministic settle, on the CPU and on the GPU:
 
 - `terrain/heightmap.cuh`: bilinear `sample_height`.
-- `robot/wheel.cuh`: `wheel_contact`, the hub height of a wheel resting on the terrain.
+- `robot/wheel.cuh`: `wheel_contact`, the hub height of a wheel resting on the terrain. The rim
+  is sampled on `n_across` lines across the tread, from one face of the wheel to the other.
 - `common/pose.cuh`: `body_to_map`.
 - `settle/settle.cuh`: `body_rest_from_hub_heights`, `settle_on_three_wheels`, `wheel_gap`, and
   `settle`, which returns every rest of the robot. Each round fits the pose to the hubs where
   they are on the map, so a plane of any slope up to 45 degrees is settled after one round. Each rest carries `last_step`, how far the
   pose moved in the final round, so that a rest that did not settle can be rejected.
-- `robot/robot.cuh`: the robot carries its underside (`Belly`, a rectangle sampled on a grid) and
-  its `Limits` on roll, pitch and clearance.
-- `settle/settle.cuh`: the clearance of each rest, the smallest height of the belly's sample
-  points above the terrain.
+- `robot/robot.cuh`: the robot carries its wheel radius and width, its underside (`bellies`, up
+  to `MAX_BELLIES` rectangles, each a `Belly` sampled on a grid; one with no sample points is
+  not used) and its `Limits` on roll, pitch and clearance.
+- `settle/settle.cuh`: the clearance of each rest, the smallest height above the terrain among
+  the sample points of all belly rectangles.
 - `settle/settle_summary.cuh`: `summarize_settle` reduces the rests of a placement to one
   `SettleSummary`: the signed ranges of roll and pitch, the height, the smallest clearance, the
   rocking gap, the largest `last_step`, and the flags `valid`, `in_bounds` and `feasible`. A
@@ -110,8 +117,11 @@ The deterministic settle, on the CPU and on the GPU:
   at all makes the placement invalid. The batch functions return only the summary.
 - `settle/settle_check.hpp`: `robot_problem` and `settings_problem`, host-side checks that
   return `nullptr` or one sentence saying what is wrong.
-- `robot/robots.hpp`: `helhest()`, the measured Helhest Junior with a belly taken from its 3D
-  model.
+- `robot/robots.hpp`: `helhest()`, the measured Helhest Junior, with a belly of three rectangles
+  taken from its 3D model: the box and the two tail rails, with the rear wheel between them.
+  `pyros()`, four wheels, with a belly of three rectangles that reach up to the wheels without
+  overlapping: the strip down the middle and the outer ends of the two side pods. Its numbers
+  come from the 3D model and the maker's catalogue, not from the robot; see step 1 below.
 - `settle/settle_cpu.hpp`: `settle_batch_cpu`, a loop over placements, on all cores with OpenMP.
 - `settle/settle_kernel.cuh`: the kernel and `settle_launch`, which only starts it on a stream
   and can go into a CUDA graph.
@@ -124,7 +134,8 @@ The deterministic settle, on the CPU and on the GPU:
 
 Tests: closed forms and properties for the math (`test_pose`, `test_heightmap`, `test_wheel`,
 `test_settle`, `test_settle_summary`), the host-side checks (`test_settle_check`), the Helhest
-description on planes at its limits and over blocks (`test_robots`), and `test_settler`, which
+and Pyros descriptions on planes at their limits and over blocks under and beside each part of
+the underside (`test_robots`), and `test_settler`, which
 compares both backends of the `Settler` with `settle_batch_cpu` for three robots on two
 terrains and checks the reuse, the copies, the size checks and the refusals.
 
@@ -141,7 +152,9 @@ placements, launch, wait, download.
 | Six wheels | 2730 ms       | 385 ms          | 23 ms  |
 
 Allocating the buffers once saves 0.3 to 0.9 ms per call. The numbers depend on the state of
-the machine: the same program has measured 2.4 times slower on the same laptop.
+the machine: the same program has measured 2.4 times slower on the same laptop. They were
+measured before the wheels had a width and the underside several rectangles, and have not been
+measured again.
 
 ## Next
 
@@ -152,6 +165,10 @@ Done, except:
 - `taros()` in `robot/robots.hpp`, which waits for the measured numbers of the robot.
 - The belly of `helhest()` ends 0.20 m ahead of the front axle, as on the 3D model; a ruler
   measurement of the chassis says 0.11 m. To be checked on the robot.
+- `pyros()` waits for numbers from the robot. The wheelbase (1.537 m), the track (1.27 m) and
+  the hub height are inferred from the 3D model, whose description reads them from a file that
+  was not available. The pitch limits (30 degrees) are a choice: no source gives a climbing
+  limit or the center of mass. The roll limits are the catalogue's transverse slope.
 
 ### 2. The `Settler` object
 
@@ -198,6 +215,10 @@ interface has settled.
 
 ## Known limits and later optimizations
 
+- The belly is flat rectangles. Where a rectangle is larger than the part it stands for, or
+  lower, it claims room that is not there: inside the wheel arches of Pyros and at the rear
+  corners of the Helhest box. The error is on the safe side. The corners of the Pyros footprint
+  ahead of the front wheels and behind the rear wheels are left out; the body has nothing there.
 - The wheel stays upright in the model when the body rolls. The hub is then too high by
   `r * (1 - cos(roll))`, about 2 cm at 20 degrees for a 0.35 m wheel.
 - `settle_on_three_wheels` stops as invalid when a round finds no pose. The first round places
